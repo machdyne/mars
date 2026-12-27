@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mars-router"
+version = "0.1.0"
+description = "Auto-router for KiCad boards: length-matched buses and coupled pairs, finished with arcs"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {file = "LICENSE.md"}
+authors = [{name = "Lone Dynamics Corporation"}]
+dependencies = ["numpy>=1.24", "shapely>=2.0"]
+
+[project.optional-dependencies]
+render = ["matplotlib>=3.6"]
+test = ["pytest>=7"]
+
+[project.scripts]
+mars = "mars.cli:main"
+
+[tool.setuptools]
+packages = ["mars"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

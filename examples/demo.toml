@@ -1,0 +1,45 @@
+# mars job for the synthetic demo board (examples/gen_demo.py)
+board = "demo/demo.kicad_pcb"
+output = "demo/demo-routed.kicad_pcb"
+layers = ["F.Cu", "In2.Cu", "B.Cu"]
+grid = 0.05
+iterations = 60
+tune_passes = 3
+
+[round]
+rmax = 1.0
+rmin = 0.02
+
+[defaults]
+edge_clearance = 0.3
+hole_to_hole = 0.25
+
+# BGA balls take a via only at the ball centre (via-in-pad)
+[footprint.U1]
+via_in_pad = "centre"
+
+# Single-ended data. Width/clearance come from the DATA net class in
+# demo.kicad_pro; the 0.10 mm neck-down inside U1 comes from demo.kicad_dru.
+[class.data]
+nets = ['^/D\d+$']
+clearance = 0.15
+
+# Differential pairs: 0.11 mm tracks, 0.125 mm gap (from the PAIR net class),
+# outer layers only.
+[class.pairs]
+nets = ['^/DQS\d+_[PN]$', '^/CK_[PN]$']
+pair_suffix = ["_P", "_N"]
+layers = ["F.Cu", "B.Cu"]
+
+# Each byte is matched to its strobe within +/- 2 mm.
+[[group]]
+name = "byte0"
+nets = ['^/D[0-7]$']
+match_to = "/DQS0"
+tolerance = 2.0
+
+[[group]]
+name = "byte1"
+nets = ['^/D([89]|1[0-5])$']
+match_to = "/DQS1"
+tolerance = 2.0
