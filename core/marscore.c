@@ -8,8 +8,8 @@
 // usage: marscore route DIR [-i ITERS] [-s SEED]
 //        marscore tune  DIR            (reads DIR/paths.txt and DIR/targets.txt)
 //
-// Copyright (c) 2026 Lone Dynamics Corporation. All rights reserved.
-// Released under the Lone Dynamics Open License; see LICENSE.md.
+// Copyright (C) 2026 by Lone Dynamics Corporation
+// SPDX-License-Identifier: 0BSD
 
 #include <math.h>
 #include <stdint.h>

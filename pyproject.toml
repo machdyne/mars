@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Auto-router for KiCad boards: length-matched buses and coupled pairs, finished with arcs"
 readme = "README.md"
 requires-python = ">=3.11"
-license = {file = "LICENSE.md"}
+license = {text = "0BSD"}
 authors = [{name = "Lone Dynamics Corporation"}]
 dependencies = ["numpy>=1.24", "shapely>=2.0"]
 

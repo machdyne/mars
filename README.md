@@ -165,6 +165,6 @@ docs/               design notes and job file reference
 
 ## License
 
-The contents of this repo are released under the [Lone Dynamics Open License](LICENSE.md).
+The contents of this repo are released under the [BSD Zero Clause License (0BSD)](LICENSE).
 
 This project makes use of LLMs for code and documentation.
