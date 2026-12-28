@@ -165,6 +165,6 @@ docs/               design notes and job file reference
 
 ## License
 
-The contents of this repo are released under the [BSD Zero Clause License (0BSD)](LICENSE).
+The contents of this repo are released under the [BSD Zero Clause License (0BSD)](LICENSE.md).
 
 This project makes use of LLMs for code and documentation.
