@@ -123,7 +123,53 @@ pairs as well, on any octilinear run):
 Fillets on the new meander corners cost some length, so mars emits, measures
 and repeats, up to `tune_passes` times.
 
-## 5. Checks (`mars/check.py`)
+## 5. Signal integrity (`mars/fieldsolve.py`, `mars/si.py`, `mars/stitch.py`)
+
+**Field solver.**
+- The cross-section between the nearest reference planes above and below a
+  layer is meshed with a graded rectilinear grid. Solder mask and air are
+  included for outer layers.
+- Laplace's equation is solved by finite volumes, giving the Maxwell
+  capacitance matrix with the real dielectrics (C) and in vacuum (C0).
+- From these: L = C0⁻¹/c², impedance √(L/C), delay √(LC), odd/even
+  impedances, the backward coefficient kb = (Lm/L + Cm/C)/4 and the forward
+  coefficient kf = (Cm/C − Lm/L)/(2v).
+- Validated against standard microstrip and stripline formulas (within about
+  3 %).
+
+**Delay.** A net's delay is the sum of:
+- each track's length × the delay per mm of its layer and width;
+- each via's barrel delay between the layers it joins;
+- the package delay of the pins at its ends.
+
+Delay groups are tuned in ps. The core converts the remaining need into
+meander height per layer, using `delay.txt`.
+
+**Crosstalk at the receiver**, summed over aggressors:
+- FEXT = |kf| · coupled length / t_rise.
+- NEXT = kb · min(1, L / L_sat), where L_sat = t_rise / (2 t_d).
+- Inside a length group, all lines are driven together from one end. Their
+  NEXT goes back to the drivers, so only |Γ_driver| · NEXT reaches the
+  receiver.
+
+**Spacing rules.**
+- They enter the router as extra keep-out between classes: the disk radius is
+  the larger of the clearance and the spacing rule, outside zones.
+- The emitter honours them when it fillets corners.
+- Classes with `split_groups` get one subclass per length group, so spacing
+  between groups can differ from spacing within a group.
+
+**Return paths.**
+- The board's zone fills give the reference copper.
+- Each track's band (width + 2h on each side) must lie on one net of its
+  reference plane. Otherwise it is flagged as a void or a split crossing.
+- Each via that changes reference plane needs either a via of the common net
+  nearby, or a capacitor between the two nets.
+- `mars stitch` places both, with a clearance check against all copper on
+  every layer they touch. Capacitors are placed greedily, each covering as
+  many changes as it can.
+
+## 6. Checks (`mars/check.py`)
 
 `mars check` does not use the grid. It loads the output board and measures:
 

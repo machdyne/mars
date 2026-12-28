@@ -67,6 +67,9 @@ an obstacle.
 | `pair_suffix` | `["_P", "_N"]` makes this a pair class: nets are grouped into pairs by their base name |
 | `gap` | pair gap (edge to edge); default from DRU `diff_pair_gap` or the net class |
 | `pair_via_pitch` | centre distance of a pair's two vias (default: max(via + clearance, drill + hole_to_hole)) |
+| `meander_gap` | edge gap between the legs of length-tuning meanders (default: max(clearance, 3 × width)). Legs closer than this couple to each other, so a meander adds less delay than its length. |
+| `split_groups` | `true`: every length group gets its own subclass (`data/byte0`, ...), so spacing rules can tell groups apart |
+| `spacing_same_group`, `spacing_other_group` | extra edge spacing within one group / between groups of this class (outside neck-down zones) |
 | `zones` | `{ "courtyard:U1" = { width = 0.1, clearance = 0.1 } }`: rules inside a region |
 
 Where each value comes from, first match wins:
@@ -105,9 +108,47 @@ not swap P and N.
 | `match_to` | optional reference (net or pair base name); default: the longest member |
 | `tolerance` | ± window around the target |
 | `offset` | target = reference length + offset |
+| `tolerance_ps`, `offset_ps` | match **delay** instead of length. Each track counts at its layer's field-solved delay per mm, vias add their barrel delay, and package pin delays are included. Needs a stackup in the board. |
+
+`match_to` may name a net or pair that the job does not route. Its existing
+copper on the input board is then the reference.
 
 Lengths are track lengths from pad to pad (arcs included, via barrels not
 included). For a pair, the length is the mean of P and N.
+
+## `[[spacing]]`
+
+Extra edge-to-edge spacing between routed classes, for crosstalk. It applies
+outside neck-down zones; inside them the zone clearance rules.
+
+```toml
+[[spacing]]
+between = ["data", "addr"]      # class or subclass names ("data/byte0")
+gap = 0.3
+```
+
+Pick the numbers from `mars si JOB`. It prints NEXT and FEXT against gap for
+each layer, from the field solver.
+
+## `[si]`
+
+Signal-integrity settings, used by delay-based groups, `mars check`, `mars si`
+and `mars stitch`.
+
+| key | default | meaning |
+|---|---|---|
+| `planes` | auto: non-routing layers whose zones cover ≥ 30 % of the board | reference-plane copper layers |
+| `rise_time_ps` | `300` | edge rate for crosstalk |
+| `driver_ohm` | `40` | driver impedance. Within one length group, all lines are driven from the same end at the same time, so only the part of the near-end crosstalk that reflects off the driver reaches the receiver. |
+| `xtalk_max` | `0.05` | crosstalk budget per victim (fraction of the swing), summed over aggressors |
+| `stitch_distance` | `1.0` | a layer change between two planes of the same net needs a via of that net within this distance |
+| `cap_distance` | 3 × `stitch_distance` | a layer change between planes of different nets needs a decoupling capacitor between them within this distance |
+| `stitch_clearance` | `0.15` | clearance used by `mars stitch` to other nets' copper (a routed class's own clearance applies if larger) |
+| `via_delay_ps` | from geometry | fixed delay per via instead of the barrel estimate |
+| `pin_delays` | none | `{ U1 = "u1.csv" }`: package delay per pin, added to the net's delay. Accepts Vivado's package-pin CSV (the `Min/Max Trace Delay (ps)` columns are averaged) or a plain `pin,delay_ps` file. |
+
+The stackup comes from the board file (KiCad's Board Setup › Physical
+Stackup): thicknesses, εr and solder mask.
 
 ## `[[keepout]]`
 

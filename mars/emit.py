@@ -67,6 +67,9 @@ class Emitter:
         self.ix = CuIndex()
         self.edge_clr = job.edge_clearance
         self.zone_geoms = {zi: z.geom for zi, z in enumerate(job.zones, start=1)}
+        self.cls_of = {r.id: r.cls for r in job.rnets}
+        cl = list(job.classes.values())
+        self.max_spacing = max([job.spacing(a, b) for a in cl for b in cl] + [0.0])
         self._static()
 
     # ---------------------------------------------------------------- helpers
@@ -117,9 +120,11 @@ class Emitter:
             for ly in b.copper:
                 self.ix.add(ly, bd, ("edge",), self.edge_clr, "edge")
 
-    def clear(self, layer, geom, owners, myclr, partner=None, partner_need=0.0):
-        """True if ``geom`` keeps its clearances on ``layer``. ``owners``: owners to ignore."""
-        for (ly, g, own, oc, kind) in self.ix.near(layer, geom):
+    def clear(self, layer, geom, owners, myclr, partner=None, partner_need=0.0, mycls=None):
+        """True if ``geom`` keeps its clearances on ``layer``. ``owners``: owners to ignore.
+        ``mycls``: the class of the copper being placed, for spacing rules between classes."""
+        in_zone = mycls is not None and any(z.intersects(geom) for z in self.zone_geoms.values())
+        for (ly, g, own, oc, kind) in self.ix.near(layer, geom, pad=0.6 + self.max_spacing):
             if own in owners:
                 continue
             d = geom.distance(g)
@@ -131,6 +136,8 @@ class Emitter:
                 need = partner_need
             else:
                 need = max(myclr, oc)
+                if mycls is not None and not in_zone and own[0] == "r" and own[1] in self.cls_of:
+                    need = max(need, self.job.spacing(mycls, self.cls_of[own[1]]))
             if d < need - 1e-4:
                 return False
         return True
@@ -191,7 +198,7 @@ class Emitter:
                                          math.atan2(T2[1] - C[1], T2[0] - C[0]), sgn))
                 w, k = self.zone_rule(cls, g)
                 w = w_override or w
-                if self.clear(layer, g.buffer(w / 2, 16), owners, k, partner, partner_need):
+                if self.clear(layer, g.buffer(w / 2, 16), owners, k, partner, partner_need, mycls=cls):
                     return r
                 r *= 0.7
             return min(0.01, rgeo)   # tiny arc: within microns of the corner the router placed
@@ -305,7 +312,7 @@ class Emitter:
                 ok = True
                 for rr in (r - o, r + o):
                     g = LineString(G.arc_pts(C, rr, a0, a1, sgn)).buffer(cls.width / 2, 16)
-                    if not self.clear(layer, g, {own}, self.zone_rule(cls, g)[1]):
+                    if not self.clear(layer, g, {own}, self.zone_rule(cls, g)[1], mycls=cls):
                         ok = False
                         break
                 if ok:
@@ -355,7 +362,7 @@ class Emitter:
                         T1, M, T2, C, sgn = G.fillet(c, r)
                         g = LineString(G.arc_pts(C, r, math.atan2(T1[1] - C[1], T1[0] - C[0]),
                                                  math.atan2(T2[1] - C[1], T2[0] - C[0]), sgn)).buffer(cls.width / 2, 16)
-                        if self.clear(layer, g, {own}, self.zone_rule(cls, g)[1]):
+                        if self.clear(layer, g, {own}, self.zone_rule(cls, g)[1], mycls=cls):
                             out.append(("L", p[1], T1))
                             out.append(("A", T1, M, T2, C, r, sgn))
                             prims[i + 1] = ("L", T2, q[2])

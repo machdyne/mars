@@ -1,3 +1,3 @@
 """mars: an auto-router for KiCad boards with length matching, coupled pairs and arc-finished tracks."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

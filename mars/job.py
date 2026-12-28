@@ -49,6 +49,10 @@ class RuleClass:
     pair_via_pitch: float = 0.0
     zones: dict = field(default_factory=dict)        # zone index -> (width, clearance)
     max_vias: int = 0                                # 0 = no limit (reported only)
+    meander_gap: float = 0.0                         # edge gap between meander legs
+    spacing_same: float = 0.0                        # spacing within one length group of this class
+    spacing_other: float = 0.0                       # spacing between groups of this class
+    parent: str = ""                                 # base class name for per-group subclasses
     rmax: float = 1.0                                # largest fillet radius when rounding
 
     @property
@@ -77,6 +81,8 @@ class Group:
     ref: int                           # RNet id or -1 (match to the longest)
     tolerance: float
     offset: float = 0.0
+    unit: str = "mm"                   # "ps": tolerance/offset are delays
+    fixed_ref: tuple = None            # reference nets not routed by the job (existing copper)
 
 
 class JobError(Exception):
@@ -132,6 +138,11 @@ class Job:
         self._build_classes()
         self._build_nets()
         self.groups = self._build_groups()
+        self._split_groups()
+        self.spacing_rules = {}
+        for sp_ in self.raw.get("spacing", []):
+            a, b = sp_["between"]
+            self.spacing_rules[frozenset((a, b))] = float(sp_["gap"])
         a = j.get("area")
         if a:
             self.area = tuple(map(float, a))
@@ -215,6 +226,10 @@ class Job:
                            {self.layers.index(k): float(v) for k, v in c.get("layer_cost", {}).items()},
                            pair, float(gap or 0.0), float(c.get("pair_via_pitch", 0.0)),
                            max_vias=int(c.get("max_vias", 0)), rmax=float(c.get("rmax", self.raw.get("round", {}).get("rmax", 1.0))))
+            rc.meander_gap = float(c.get("meander_gap", max(rc.clearance, 3 * rc.width)))
+            rc.spacing_same = float(c.get("spacing_same_group", 0.0))
+            rc.spacing_other = float(c.get("spacing_other_group", 0.0))
+            rc.parent = name
             if pair and not rc.pair_via_pitch:
                 rc.pair_via_pitch = max(rc.via_size + rc.clearance, rc.via_drill + self.hole_clearance)
             # zones from the job
@@ -273,6 +288,35 @@ class Job:
             for n in r.nets:
                 self.by_name.setdefault(n, r)
 
+    def _split_groups(self):
+        """Classes with split_groups = true get one subclass per length group (for spacing rules)."""
+        import dataclasses
+        for name, c in list(self.classes.items()):
+            if not self.raw["class"][name].get("split_groups"):
+                continue
+            for g in self.groups:
+                sub = None
+                for r in self.rnets:
+                    if r.id in g.members and r.cls is c:
+                        if sub is None:
+                            sub = dataclasses.replace(c, name="%s/%s" % (name, g.name), zones=dict(c.zones),
+                                                      layer_cost=dict(c.layer_cost))
+                            self.classes[sub.name] = sub
+                        r.cls = sub
+
+    def spacing(self, a, b):
+        """Extra edge spacing between routed copper of classes a and b (outside neck-down zones)."""
+        if a.parent == b.parent:
+            if a.name == b.name:
+                return a.spacing_same
+            return max(a.spacing_other, b.spacing_other)
+        for ka in (a.name, a.parent):
+            for kb in (b.name, b.parent):
+                v = self.spacing_rules.get(frozenset((ka, kb)))
+                if v is not None:
+                    return v
+        return 0.0
+
     @staticmethod
     def _take(taken, net, cls):
         if net in taken:
@@ -287,15 +331,26 @@ class Job:
             if not mem:
                 raise JobError("length group %s matches no routed nets" % g.get("name"))
             ref = -1
+            fixed = None
             if g.get("match_to"):
                 r = self.by_name.get(g["match_to"])
                 if r is None:
-                    raise JobError("length group %s: match_to %s is not a routed net or pair" % (g.get("name"), g["match_to"]))
-                ref = r.id
-                if ref not in mem:
-                    mem.append(ref)
-            out.append(Group(g.get("name", "group%d" % len(out)), mem, ref, float(g.get("tolerance", 1.0)),
-                             float(g.get("offset", 0.0))))
+                    # a net (or pair base name) that this job does not route: its existing copper is the reference
+                    base = g["match_to"]
+                    cand = [n for n in {p.net for p in self.board.pads} if n == base or n in (base + "_P", base + "_N")]
+                    if not cand:
+                        raise JobError("length group %s: match_to %s is not a net on the board" % (g.get("name"), base))
+                    fixed = tuple(sorted(cand))
+                else:
+                    ref = r.id
+                    if ref not in mem:
+                        mem.append(ref)
+            if "tolerance_ps" in g:
+                out.append(Group(g.get("name", "group%d" % len(out)), mem, ref, float(g["tolerance_ps"]),
+                                 float(g.get("offset_ps", 0.0)), "ps", fixed))
+            else:
+                out.append(Group(g.get("name", "group%d" % len(out)), mem, ref, float(g.get("tolerance", 1.0)),
+                                 float(g.get("offset", 0.0)), "mm", fixed))
         return out
 
 

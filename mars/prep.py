@@ -256,6 +256,7 @@ def build(job, workdir, log=print):
     nogo.tofile(os.path.join(workdir, "nogo.bin"))
     zone.tofile(os.path.join(workdir, "zone.bin"))
     write_classes(job, classes, workdir)
+    write_delays(job, classes, workdir, log)
     write_nets(job, g, classes, workdir, log)
     with open(os.path.join(workdir, "grid.txt"), "w") as f:
         f.write("%d %d %d %.9g %.9g %.9g %d\n" % (g.nx, g.ny, L, g.res, g.x0, g.y0, len(job.zones)))
@@ -281,9 +282,31 @@ def write_classes(job, classes, wd):
             vr = (c.pair_via_pitch / 2 + c.via_size / 2) if c.pair else c.via_size / 2
             vd = (c.pair_via_pitch / 2 + c.via_drill / 2) if c.pair else c.via_drill / 2
             lc = " ".join("%.9g" % c.layer_cost.get(l, 1.0) for l in range(len(job.layers)))
-            f.write("%d %d %.9g %.9g %.9g %.9g %.9g %.9g %s | %s\n" % (
+            f.write("%d %d %.9g %.9g %.9g %.9g %.9g %.9g %s | %s | %.9g\n" % (
                 int(c.pair), lm, vr, vd, c.via_size / 2, c.via_drill / 2, c.via_cost,
-                (c.width / 2 if not c.pair else c.pitch / 2 + c.width / 2), lc, " ".join(zs)))
+                (c.width / 2 if not c.pair else c.pitch / 2 + c.width / 2), lc, " ".join(zs),
+                max(c.meander_gap, c.clearance)))
+        # extra spacing between classes (crosstalk rules), applied outside neck-down zones
+        for a in classes:
+            f.write(" ".join("%.9g" % job.spacing(a, b) for b in classes) + "\n")
+
+
+def write_delays(job, classes, wd, log=print):
+    """Delay per mm (ps) for each class on each routing layer, from the field solver (1.0 without a stackup)."""
+    rows = []
+    try:
+        from .si import SI
+        si = SI(job, job.board)
+        for c in classes:
+            rows.append([si.pps(ly, c.width) for ly in job.layers])
+        log("delay per mm: " + ", ".join("%s %.2f ps" % (ly, si.pps(ly, classes[0].width)) for ly in job.layers))
+    except Exception as e:      # no stackup: lengths only
+        if any(g.unit == "ps" for g in job.groups):
+            raise
+        rows = [[1.0] * len(job.layers) for _ in classes]
+    with open(os.path.join(wd, "delay.txt"), "w") as f:
+        for r in rows:
+            f.write(" ".join("%.6f" % v for v in r) + "\n")
 
 
 def write_nets(job, g, classes, wd, log=print):

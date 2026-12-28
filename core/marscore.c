@@ -34,7 +34,9 @@ typedef struct {
     double vr, vdr, vr1, vdr1, viacost, hw0;
     double lcost[MAXL];
     double hw[MAXZ], clr[MAXZ];
+    double mgap, pps[MAXL];
 } Class;
+static double XSP[MAXC][MAXC];          // extra spacing between classes (outside zones)
 static Class C[MAXC];
 static int NCL;
 
@@ -86,8 +88,16 @@ static void load(const char *dir) {
         for (int l = 0; l < NL; l++) if (fscanf(f, "%lf", &k->lcost[l]) != 1) die("bad layer cost");
         char bar[4]; if (fscanf(f, "%3s", bar) != 1) die("bad class separator");
         for (int z = 0; z <= NZ; z++) if (fscanf(f, "%lf %lf", &k->hw[z], &k->clr[z]) != 2) die("bad zone rule");
+        if (fscanf(f, "%3s %lf", bar, &k->mgap) != 2) die("bad meander gap");
     }
+    for (int a = 0; a < NCL; a++) for (int b = 0; b < NCL; b++) if (fscanf(f, "%lf", &XSP[a][b]) != 1) die("bad spacing matrix");
     fclose(f);
+    snprintf(fn, sizeof fn, "%s/delay.txt", dir); f = fopen(fn, "r");
+    for (int c = 0; c < NCL; c++) for (int l = 0; l < NL; l++) {
+        C[c].pps[l] = 1.0;
+        if (f && fscanf(f, "%lf", &C[c].pps[l]) != 1) die("bad delay.txt");
+    }
+    if (f) fclose(f);
     snprintf(fn, sizeof fn, "%s/nets.txt", dir); f = fopen(fn, "r"); if (!f) die("no nets.txt");
     if (fscanf(f, "%d", &NN) != 1) die("bad nets.txt");
     N = xcalloc(NN, sizeof(Net));
@@ -158,6 +168,7 @@ static int *USED;                         // classes in use
 static void mkdisks(void) {
     for (int a = 0; a < NCL; a++) for (int c = 0; c < NCL; c++) for (int z = 0; z <= NZ; z++) {
         double cl = fmax(C[a].clr[z], C[c].clr[z]);
+        if (z == 0) cl = fmax(cl, XSP[a][c]);
         DTT[a][c][z] = mkdisk(C[a].hw[z] + C[c].hw[z] + cl);
         DTV[a][c][z] = mkdisk(fmax(C[a].hw[z] + C[c].vr + cl, C[a].hw[z] + C[c].vdr + HOLE_CU));
         DVT[a][c][z] = mkdisk(fmax(C[a].vr + C[c].hw[z] + cl, C[a].vdr + C[c].hw[z] + HOLE_CU));
@@ -576,29 +587,54 @@ static void route_phase(const char *dir, int iters, unsigned seed) {
     qsort(ord, NN, sizeof(Net *), cmp_crit);
     TURNBACK = 0;
     int best = 1 << 30;
+    uint8_t *dead = xcalloc(NN, 1);          // objects with no legal route at all: skipped after the first try
+    Pt **bestp = xcalloc(NN, sizeof(Pt *)); int *bestl = xcalloc(NN, sizeof(int)), *besti = xcalloc(NN * 3, sizeof(int));
     for (int it = 0; it < iters; it++) {
         PRES = 0.5 * pow(1.35, it);
         int rerouted = 0, failed = 0;
         for (int k = 0; k < NN; k++) {
             Net *n = ord[k];
             if (it > 0 && n->ok && conflicts_self_excluded(n, 0) == 0) continue;
+            if (dead[n - N]) continue;
             if (n->plen) stamp(n, -1);
             TURNBACK = C[n->cls].pair ? (int)ceil(2.0 * C[n->cls].hw[0] / RES) : 0;
             VIASTRAIGHT = C[n->cls].pair ? (int)ceil(C[n->cls].vr / RES) + 1 : 0;
             int ok = route_obj(n, 0);
             if (!ok) ok = route_obj(n, 1);
             n->ok = ok; rerouted++;
-            if (ok) stamp(n, +1); else { failed++; free(n->path); n->path = NULL; n->plen = 0; }
+            if (ok) stamp(n, +1); else { failed++; dead[n - N] = 1; free(n->path); n->path = NULL; n->plen = 0;
+                fprintf(stderr, "  no legal route for %s\n", n->name); }
         }
         int tot = 0, bad = 0;
         for (int k = 0; k < NN; k++) { Net *n = &N[k]; if (!n->ok) continue; int c = conflicts_self_excluded(n, 1); tot += c; bad += c > 0; }
         fprintf(stderr, "iter %2d: rerouted %3d, failed %d, objects in conflict %3d (%d cells)\n", it, rerouted, failed, bad, tot);
-        if (tot < best) best = tot;
+        if (bad && bad <= 12) {
+            fprintf(stderr, "  in conflict:");
+            for (int k = 0; k < NN; k++) if (N[k].ok && conflicts_self_excluded(&N[k], 0)) fprintf(stderr, " %s", N[k].name);
+            fprintf(stderr, "\n");
+        }
+        if (tot < best) {          // keep the best state seen
+            best = tot;
+            for (int k = 0; k < NN; k++) {
+                free(bestp[k]); bestp[k] = NULL; bestl[k] = N[k].plen;
+                if (N[k].plen) { bestp[k] = xcalloc(N[k].plen, sizeof(Pt)); memcpy(bestp[k], N[k].path, sizeof(Pt) * N[k].plen); }
+                besti[3 * k] = N[k].ok; besti[3 * k + 1] = N[k].imp0; besti[3 * k + 2] = N[k].imp1;
+            }
+        }
         if (tot == 0) break;
         // shuffle the order of the conflicting objects a little so ties break differently
         for (int k = NN - 1; k > 0; k--) if (rand() % 4 == 0) { int j = rand() % (k + 1); if (C[ord[j]->cls].pair == C[ord[k]->cls].pair) { Net *t = ord[k]; ord[k] = ord[j]; ord[j] = t; } }
     }
     free(ord);
+    // restore the best state
+    for (int k = 0; k < NN; k++) if (N[k].plen) stamp(&N[k], -1);
+    for (int k = 0; k < NN; k++) {
+        free(N[k].path); N[k].path = bestp[k]; N[k].plen = bestl[k];
+        N[k].ok = besti[3 * k]; N[k].imp0 = besti[3 * k + 1]; N[k].imp1 = besti[3 * k + 2];
+        if (N[k].plen) stamp(&N[k], +1);
+    }
+    fprintf(stderr, "best state: %d conflict cells\n", best);
+    free(dead); free(bestl); free(besti); free(bestp);
     write_paths(dir); write_report(dir, "route");
 }
 
@@ -611,9 +647,10 @@ static int own_far(Net *n, Pt p, int lo, int hi, int mind2) {
     }
     return 1;
 }
+static int TUNE_PS = 0;
 static double add_meander(Net *n, double need, double maxadd) {
     const Class *k = &C[n->cls];
-    int pitch = (int)ceil((2 * k->hw[0] + k->clr[0]) / RES + 0.5);
+    int pitch = (int)ceil((2 * k->hw[0] + k->mgap) / RES + 0.5);
     if (pitch < 2) pitch = 2;
     int mind2 = (pitch - 1) * (pitch - 1);
     // smallest tooth height: pairs need room for concentric fillets on both corners of a tooth side
@@ -624,7 +661,7 @@ static double add_meander(Net *n, double need, double maxadd) {
         if (a.l < 0 || b.l != a.l || (a.x == b.x && a.y == b.y)) { i++; continue; }
         int dx = b.x - a.x, dy = b.y - a.y, j = i + 1;
         while (j + 1 < n->plen && n->path[j + 1].l == a.l && n->path[j + 1].x - n->path[j].x == dx && n->path[j + 1].y - n->path[j].y == dy) j++;
-        int run = j - i; double dn = (dx && dy) ? 1.41421356 : 1.0;
+        int run = j - i; double dn = ((dx && dy) ? 1.41421356 : 1.0) * (TUNE_PS ? k->pps[a.l] : 1.0);   // gain per cell, mm or ps
         int skip = 0;
         // leave the first and last pitch of the run alone (corners)
         if (!skip && run >= 4 * pitch) {
@@ -643,7 +680,7 @@ static double add_meander(Net *n, double need, double maxadd) {
                             if (h < A && w > 0 && w < pitch) continue;   // tooth outline: two legs and the top
                             Pt p = {a.l, base.x + nx * h + dx * w, base.y + ny * h + dy * w};
                             if (!track_static(n, p.l, p.x, p.y) || OT[n->cls][LI(p.l, p.x, p.y)] > 0) okc = 0;
-                            else if (dn > 1 && (!track_static(n, p.l, p.x + 1, p.y) || !track_static(n, p.l, p.x, p.y + 1))) okc = 0;
+                            else if (dx && dy && (!track_static(n, p.l, p.x + 1, p.y) || !track_static(n, p.l, p.x, p.y + 1))) okc = 0;
                             else if (!own_far(n, p, i - pitch, j + pitch, mind2)) okc = 0;
                         }
                     }
@@ -677,8 +714,9 @@ static void tune_phase(const char *dir) {
     read_paths(dir);
     for (int i = 0; i < NN; i++) if (N[i].ok) stamp(&N[i], +1);
     char fn[1024]; snprintf(fn, sizeof fn, "%s/targets.txt", dir); FILE *f = fopen(fn, "r"); if (!f) die("no targets.txt");
-    int id; double lo, hi; int tuned = 0, short_ = 0;
-    while (fscanf(f, "%d %lf %lf", &id, &lo, &hi) == 3) {
+    int id, unit; double lo, hi; int tuned = 0, short_ = 0;
+    while (fscanf(f, "%d %lf %lf %d", &id, &lo, &hi, &unit) == 4) {
+        TUNE_PS = unit == 1;
         Net *n = NULL; for (int i = 0; i < NN; i++) if (N[i].id == id) n = &N[i];
         if (!n || !n->ok || lo <= 0) continue;
         stamp(n, -1);
@@ -689,7 +727,7 @@ static void tune_phase(const char *dir) {
             added += g;
         }
         stamp(n, +1);
-        tuned++; if (added < lo - 1e-6) { short_++; fprintf(stderr, "tune: %s short by %.2f mm\n", n->name, lo - added); }
+        tuned++; if (added < lo - 1e-6) { short_++; fprintf(stderr, "tune: %s short by %.2f %s\n", n->name, lo - added, TUNE_PS ? "ps" : "mm"); }
     }
     fclose(f);
     fprintf(stderr, "tuned %d objects, %d still short\n", tuned, short_);

@@ -71,3 +71,36 @@ def test_kicad_drc_if_available(routed):
     c, items = summarise(run(str(d / "demo-routed.kicad_pcb")), r"^/(D\d|DQS|CK)")
     bad = {k: v for k, v in c.items() if k[1] == "routed" and k[0] not in ("diff_pair_uncoupled_length_too_long",)}
     assert not bad, "\n".join(items)
+
+
+def test_board_tuner_closes_groups(tmp_path):
+    """Route without length passes, then match lengths on the finished board with `mars tune`."""
+    subprocess.run([sys.executable, os.path.join(ROOT, "examples", "gen_demo.py"), str(tmp_path), "--bytes", "1"], check=True)
+    (tmp_path / "job.toml").write_text(JOB.replace('grid = 0.05', 'grid = 0.05\ntune_passes = 0'))
+    from mars.job import Job
+    from mars.route import route
+    from mars.boardtune import tune_board
+    from mars.check import check
+    job = Job(str(tmp_path / "job.toml"))
+    route(job, log=lambda *a: None)
+    before = check(Job(str(tmp_path / "job.toml")), str(tmp_path / "demo-routed.kicad_pcb"))
+    tune_board(Job(str(tmp_path / "job.toml")), str(tmp_path / "demo-routed.kicad_pcb"), str(tmp_path / "tuned.kicad_pcb"),
+               log=lambda *a: None)
+    after = check(Job(str(tmp_path / "job.toml")), str(tmp_path / "tuned.kicad_pcb"))
+    assert len(after.items["length"]) <= len(before.items["length"])
+    assert not after.items["length"], after.text()
+    for k in ("clearance", "corner", "unconnected"):
+        assert not after.items[k], after.text()
+
+
+def test_delay_groups_in_ps(tmp_path):
+    subprocess.run([sys.executable, os.path.join(ROOT, "examples", "gen_demo.py"), str(tmp_path), "--bytes", "1"], check=True)
+    (tmp_path / "job.toml").write_text(JOB.replace("tolerance = 1.5", "tolerance_ps = 10"))
+    from mars.job import Job
+    from mars.route import route
+    from mars.check import check
+    job = Job(str(tmp_path / "job.toml"))
+    s = route(job, log=lambda *a: None)
+    rep = check(Job(str(tmp_path / "job.toml")), str(tmp_path / "demo-routed.kicad_pcb"))
+    assert not rep.items["length"], rep.text()
+    assert "ps" in rep.stats["group byte0"]

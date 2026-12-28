@@ -40,6 +40,21 @@ LAYERS = """  (layers
   )"""
 
 
+STACKUP = """    (stackup
+      (layer "F.Mask" (type "Top Solder Mask") (thickness 0.01) (epsilon_r 3.8))
+      (layer "F.Cu" (type "copper") (thickness 0.035))
+      (layer "dielectric 1" (type "prepreg") (thickness 0.2) (material "FR4") (epsilon_r 4.3) (loss_tangent 0.02))
+      (layer "In1.Cu" (type "copper") (thickness 0.0175))
+      (layer "dielectric 2" (type "core") (thickness 1.065) (material "FR4") (epsilon_r 4.5) (loss_tangent 0.02))
+      (layer "In2.Cu" (type "copper") (thickness 0.0175))
+      (layer "dielectric 3" (type "prepreg") (thickness 0.2) (material "FR4") (epsilon_r 4.3) (loss_tangent 0.02))
+      (layer "B.Cu" (type "copper") (thickness 0.035))
+      (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01) (epsilon_r 3.8))
+      (copper_finish "ENIG")
+      (dielectric_constraints no)
+    )"""
+
+
 def U():
     return str(uuid.uuid4())
 
@@ -155,7 +170,7 @@ class Gen:
         os.makedirs(out, exist_ok=True)
         lines = ['(kicad_pcb (version 20221018) (generator mars_demo)',
                  '  (general (thickness 1.6))', '  (paper "A4")', LAYERS,
-                 '  (setup (pad_to_mask_clearance 0))']
+                 '  (setup', STACKUP, '    (pad_to_mask_clearance 0))']
         for i, nm in enumerate(self.nets):
             lines.append("  (net %d %s)" % (i, q(nm)))
         lines += self.fps

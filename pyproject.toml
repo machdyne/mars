@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mars-router"
-version = "0.1.0"
+version = "0.2.0"
 description = "Auto-router for KiCad boards: length-matched buses and coupled pairs, finished with arcs"
 readme = "README.md"
 requires-python = ">=3.11"

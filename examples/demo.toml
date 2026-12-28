@@ -10,6 +10,14 @@ tune_passes = 3
 rmax = 1.0
 rmin = 0.02
 
+# Signal integrity: In1.Cu is the ground plane. In2.Cu is a routing layer here, so B.Cu and
+# In2.Cu are referenced to In1 through the thick core (a cheap 4-layer stack, not an
+# SI-friendly one: `mars si` shows what that costs).
+[si]
+planes = ["In1.Cu"]
+rise_time_ps = 500
+xtalk_max = 0.08
+
 [defaults]
 edge_clearance = 0.3
 hole_to_hole = 0.25

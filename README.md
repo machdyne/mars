@@ -32,6 +32,19 @@ Every corner is an arc. Red is F.Cu, yellow In2.Cu, blue B.Cu.*
   longer than its reference allows, the reference is lengthened instead.
 - **Arcs everywhere.** Every corner of a routed track gets the largest tangent
   arc that keeps the DRC clearances, up to the class's `rmax`.
+- **Signal integrity, not just completion:**
+  - A built-in 2D field solver reads the board's stackup. From it, `mars si`
+    shows impedance, delay per mm and crosstalk against spacing for each layer.
+  - Length groups can match **delay in ps**: per-layer velocity, via barrels
+    and FPGA package pin delays (Vivado CSV) are all counted.
+  - Spacing rules between classes and between length groups control
+    crosstalk. Meander legs keep their own gap.
+  - `mars check` estimates crosstalk at each receiver: far-end crosstalk, plus
+    the near-end crosstalk that reaches it.
+  - `mars check` also checks return paths: plane voids and split crossings
+    under the routes, and missing return vias or decoupling capacitors where a
+    signal changes reference plane.
+  - `mars stitch` places those return vias and capacitors.
 - **Independent check.** `mars check` measures the real copper with shapely. It
   covers connectivity, clearance (including copper-to-hole), widths, angled
   corners, group lengths, P/N skew and pair coupling. `mars.kicad_drc` runs
@@ -50,6 +63,15 @@ make test
 
 `mars route` prints a summary and the check report. It exits non-zero if
 anything is unrouted or a check fails.
+
+Other commands, which also work on boards routed by hand or by another tool:
+
+```sh
+python3 -m mars si JOB                     # impedance, delay/mm, NEXT/FEXT vs spacing per layer
+python3 -m mars tune JOB BOARD -o OUT      # add meanders until every length/delay group fits
+python3 -m mars stitch JOB BOARD -o OUT    # return vias and decoupling caps at layer changes
+python3 -m mars check JOB BOARD            # DRC-style, length, crosstalk and return-path report
+```
 
 ## A job file
 
@@ -99,6 +121,13 @@ and any DRU rules it could not use.
   only part of a board.
 - **No P/N swaps.** A pair must keep P on the same side at both ends. mars
   warns when the pads make that impossible.
+- **No split pair escapes.** A pair stays one coupled object up to a launch
+  point in front of its pads. Fine-pitch connector or BGA fields where P and N
+  must thread separately between other pads, such as SO-DIMM sockets, cannot be
+  routed yet. Route those pairs another way and keep them as fixed references;
+  `mars tune` can still tune them.
+- **`mars stitch` places capacitors without a schematic.** Add the parts to
+  your schematic afterwards; the board footprints are named `CS1`, `CS2`, and so on.
 - **Through vias only.** No blind, buried or micro vias.
 - **Copper zones are not obstacles.** Pours of other nets are expected to be
   refilled after routing. Keep-out rule areas are respected.
@@ -114,6 +143,12 @@ and any DRU rules it could not use.
   parallel at the gap. `mars check` measures coupling with current KiCad's
   semantics, where concentric arcs count as coupled. Please confirm pairs with
   KiCad 8 or 9.
+- **The SI models are design aids, not sign-off:**
+  - lossless quasi-TEM field solver;
+  - crosstalk summed as a worst case;
+  - a fixed edge rate.
+
+  Simulate critical buses with IBIS models before fabrication.
 - **Tested on synthetic boards.** The tests and demo boards are synthetic; mars
   has not been tried on many real designs yet. KiCad's DRC remains the referee.
 

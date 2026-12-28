@@ -20,6 +20,20 @@ def main(argv=None):
     c.add_argument("job")
     c.add_argument("board", nargs="?", help="board to check (default: the job's output)")
     c.add_argument("--report", help="write the report to this file")
+    st = sub.add_parser("stitch", help="add return-path vias and decoupling caps next to layer changes")
+    st.add_argument("job")
+    st.add_argument("board", nargs="?", help="board (default: the job's output); zones must be filled")
+    st.add_argument("-o", "--output", required=True)
+    st.add_argument("--no-caps", action="store_true", help="only place stitching vias")
+    st.add_argument("--fills", help="a copy of the board with zones filled, if BOARD has no fills")
+    tn = sub.add_parser("tune", help="match lengths/delays on an already routed board (adds meanders)")
+    tn.add_argument("job")
+    tn.add_argument("board")
+    tn.add_argument("-o", "--output", required=True)
+    tn.add_argument("--max-ref-shift", type=float, default=60.0, help="most a group reference may be lengthened (ps or mm)")
+    x = sub.add_parser("si", help="field-solver table: impedance, delay and crosstalk per layer")
+    x.add_argument("job")
+    x.add_argument("--width", type=float, help="track width (default: each class's width)")
     i = sub.add_parser("info", help="show the rules and routing objects a job resolves to")
     i.add_argument("job")
     a = ap.parse_args(argv)
@@ -48,6 +62,41 @@ def main(argv=None):
             if a.report:
                 open(a.report, "w").write(txt + "\n")
             return 0 if rep.ok else 1
+        if a.cmd == "stitch":
+            from .stitch import stitch
+            job = Job(a.job)
+            r = stitch(job, a.board or job.output, a.output, caps=not a.no_caps, fills=a.fills)
+            for net, x, y, lc, need, kind in r["left"]:
+                print("  not served: %s at (%.2f, %.2f) %s needs %s" % (net, x, y, lc, need))
+            return 0 if not r["left"] else 1
+        if a.cmd == "tune":
+            from .boardtune import tune_board
+            job = Job(a.job)
+            rep = tune_board(job, a.board, a.output, max_ref_shift=a.max_ref_shift)
+            for name, shift, short in rep:
+                print("group %s: reference +%.1f, %d members still short" % (name, shift, short))
+            return 0 if all(s == 0 for _, _, s in rep) else 1
+        if a.cmd == "si":
+            from .si import SI
+            job = Job(a.job)
+            si = SI(job, job.board)
+            print("reference planes: %s" % ", ".join(sorted(si.stack.planes)))
+            widths = sorted({a.width} if a.width else {c.width for c in job.classes.values() if not c.pair})
+            for ly in job.layers:
+                for w in widths:
+                    z0, td, ee = si.lines.single(ly, w)
+                    print("%-7s w %.3f: Z0 %5.1f ohm, %.2f ps/mm, er_eff %.2f, ref %s at %.3f mm"
+                          % (ly, w, z0, td, ee, si.stack.ref_plane(ly), si.stack.height(ly) or 0))
+                    gaps, kb, kf = si.coupling_table(ly, w, [0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5])
+                    print("         gap   " + " ".join("%6.2f" % g for g in gaps))
+                    print("         NEXT% " + " ".join("%6.2f" % (100 * k) for k in kb))
+                    print("         FEXT%%/10mm@%.0fps " % si.tr + " ".join("%5.2f" % (100 * k * 10 / si.tr) for k in kf))
+            for c in job.classes.values():
+                if c.pair:
+                    for li in c.layers:
+                        ly = job.layers[li]
+                        print("pair %s on %s: Zdiff %.1f ohm" % (c.name, ly, si.lines.pair(ly, c.width, c.gap)["z_diff"]))
+            return 0
         if a.cmd == "info":
             job = Job(a.job)
             print("board %s, routing layers %s, grid %.3f mm" % (job.board_path, ", ".join(job.layers), job.grid))

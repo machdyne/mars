@@ -34,7 +34,8 @@ class Report:
 
     @property
     def ok(self):
-        return not any(self.items[k] for k in ("unconnected", "clearance", "width", "corner", "length", "skew"))
+        return not any(self.items[k] for k in ("unconnected", "clearance", "spacing", "width", "corner", "length",
+                                               "skew", "crosstalk", "plane split", "return path"))
 
     def text(self):
         out = ["mars check: %s" % ("PASS" if self.ok else "FAIL")]
@@ -146,6 +147,13 @@ def check(job, board_path, skew_max=1.0):
                     need = max(need, rule(cls_of[n2], g2)[1])
                 if pair_of.get(n) == n2:
                     need = min(cls.gap - 0.005, need)
+                elif n2 in cls_of and not any(z.intersects(g) or z.intersects(g2) for z in zones.values()):
+                    sp = job.spacing(cls, cls_of[n2])
+                    if sp > need and d < sp - 1e-3:
+                        pt = shapely.ops.nearest_points(g, g2)[0]
+                        rep.add("spacing", "%s / %s on %s: %.3f mm < %.3f (spacing rule) at (%.2f, %.2f)"
+                                % (n, n2, ly, d, sp, pt.x, pt.y))
+                        continue
                 if d < need - 1e-3:
                     nclr += 1
                     pt = shapely.ops.nearest_points(g, g2)[0]
@@ -200,20 +208,47 @@ def check(job, board_path, skew_max=1.0):
     L = collections.defaultdict(float)
     for t in b.tracks:
         L[t.net] += t.length()
+    si = None
+    if any(g.unit == "ps" for g in job.groups) or "si" in job.raw:
+        from .si import SI
+        si = SI(job, b)
+        TT, VV = collections.defaultdict(list), collections.defaultdict(list)
+        for t in b.tracks:
+            TT[t.net].append(t)
+        for v in b.vias:
+            VV[v.net].append(v)
+
+    def rdelay(r):
+        ds = []
+        for k, n in enumerate(r.nets):
+            pads = [e[k] for e in r.pads] if r.is_pair else r.pads
+            ds.append(si.net_delay(n, TT[n], VV[n], pads))
+        return sum(ds) / len(ds)
+
     def rlen(r):
         return sum(L[n] for n in r.nets) / len(r.nets)
     byid = {r.id: r for r in job.rnets}
     for gr in job.groups:
-        lens = {m: rlen(byid[m]) for m in gr.members}
-        tgt = lens[gr.ref] + gr.offset if gr.ref >= 0 else max(lens.values())
+        f = rdelay if gr.unit == "ps" else rlen
+        lens = {m: f(byid[m]) for m in gr.members}
+        if gr.fixed_ref:
+            fr = []
+            for n in gr.fixed_ref:
+                if gr.unit == "ps":
+                    fr.append(si.net_delay(n, TT[n], VV[n], [p for p in b.pads if p.net == n]))
+                else:
+                    fr.append(L[n])
+            tgt = sum(fr) / len(fr) + gr.offset
+        else:
+            tgt = lens[gr.ref] + gr.offset if gr.ref >= 0 else max(lens.values())
         worst = 0.0
         for m, l in lens.items():
             if m == gr.ref:
                 continue
             worst = max(worst, abs(l - tgt))
             if abs(l - tgt) > gr.tolerance + 1e-6:
-                rep.add("length", "%s in %s: %.2f mm, target %.2f +/- %.2f" % (byid[m].name, gr.name, l, tgt, gr.tolerance))
-        rep.stats["group " + gr.name] = "target %.2f mm, worst offset %.2f mm" % (tgt, worst)
+                rep.add("length", "%s in %s: %.2f %s, target %.2f +/- %.2f" % (byid[m].name, gr.name, l, gr.unit, tgt, gr.tolerance))
+        rep.stats["group " + gr.name] = "target %.2f %s, worst offset %.2f %s" % (tgt, gr.unit, worst, gr.unit)
     worst_skew = 0.0
     for r in job.rnets:
         if r.is_pair:
@@ -242,6 +277,8 @@ def check(job, board_path, skew_max=1.0):
         unc[r.name] = L[P] - coupled
     if unc:
         rep.stats["pair uncoupled length"] = ", ".join("%s %.2f mm" % kv for kv in sorted(unc.items()))
+    if si is not None and "si" in job.raw:
+        si_checks(job, b, si, rep, cls_of, pair_of)
     rep.stats["tracks"] = "%d segments/arcs, %d arcs, %d vias on routed nets" % (
         sum(1 for t in b.tracks if t.net in cls_of), sum(1 for t in b.tracks if t.net in cls_of and t.is_arc),
         sum(1 for v in b.vias if v.net in cls_of))
@@ -283,3 +320,37 @@ def _coupled(a, c, pitch, tol=0.002):
             best = max(best, hi - lo)
         return max(0.0, best) * sa[1]
     return 0.0
+
+
+def si_checks(job, b, si, rep, cls_of, pair_of):
+    """Crosstalk and return-path checks ([si] in the job)."""
+    victims = set(cls_of)
+    group_of = {}
+    byid = {r.id: r for r in job.rnets}
+    for gr in job.groups:
+        for m in gr.members:
+            for n in byid[m].nets:
+                group_of[n] = gr.name
+    xt = si.crosstalk(victims, group_of, partner=pair_of)
+    worst = max(xt.items(), key=lambda kv: kv[1]["total"]) if xt else None
+    for v, r in sorted(xt.items(), key=lambda kv: -kv[1]["total"]):
+        if r["total"] > si.xmax:
+            rep.add("crosstalk", "%s: %.1f %% (FEXT %.1f, NEXT %.1f), worst from %s" % (
+                v, 100 * r["total"], 100 * r["fext"], 100 * r["next"], r["worst"][0][0]))
+    if worst:
+        rep.stats["crosstalk"] = "worst %s %.1f %% (budget %.0f %%, rise time %.0f ps)" % (
+            worst[0], 100 * worst[1]["total"], 100 * si.xmax, si.tr)
+    cov, bad = si.return_paths(victims)
+    if cov is None:
+        rep.add("note", "zones are not filled in this file: return paths not checked (fill zones and save first)")
+        return
+    courts = [fp.courtyard for fp in b.footprints if fp.courtyard is not None and len(fp.pads) > 16]
+    for kind, net, ly, ref, nets, L, x, y in cov["details"]:
+        if kind == "split":
+            rep.add("plane split", "%s on %s crosses %s on %s (%.1f mm) at (%.1f, %.1f)" % (net, ly, nets, ref, L, x, y))
+        elif not any(c.buffer(1.0).contains(shapely.Point(x, y)) for c in courts):
+            rep.add("plane void", "%s on %s: %.1f mm over a void in %s at (%.1f, %.1f)" % (net, ly, L, ref, x, y))
+    for net, x, y, lc, need, *_ in bad:
+        rep.add("return path", "%s via at (%.2f, %.2f) %s: needs %s" % (net, x, y, lc, need))
+    rep.stats["return paths"] = "%.1f mm over voids, %.1f mm across splits, %d layer changes without a return path" % (
+        sum(cov["uncovered"].values()), sum(cov["splits"].values()), len(bad))
