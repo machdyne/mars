@@ -123,6 +123,59 @@ pairs as well, on any octilinear run):
 Fillets on the new meander corners cost some length, so mars emits, measures
 and repeats, up to `tune_passes` times.
 
+## 4a. Lengths inside the negotiation (`tune_mode = "inline"`)
+
+Between two BGAs there is often no room for meanders, and a net's length is
+decided by which way it goes. With inline lengths the windows are part of the
+search:
+
+- **Budget and floor.** The search carries the length so far. Way beyond the
+  top of the object's window, and arriving below its bottom, cost as much as
+  crossing another object. The weight grows each pass the object ends outside
+  its window, so a length problem that persists wins over history in the end.
+- **Criticality.** Before the first pass every object is routed alone. An
+  object with little room between its shortest way and the top of its window
+  gets a higher weight on length; one whose shortest way is below its window
+  gets a detour disc at the middle of that way, sized to make up the
+  difference: on all layers (go round) or on the pads' layer only (go under).
+- **Settle mode** (`length_clean`). Changing lengths while the board is still
+  in conflict keeps the negotiation from settling. In settle mode the board is
+  first routed for completion alone. From each conflict-free state one object
+  has its length set and is held; the others get up to `length_clean` passes
+  to make way. The trial is kept if the board is conflict-free again and the
+  length score is better, otherwise the earlier state is restored.
+- **Stall breaker.** When the same few objects stay in conflict for many
+  passes, everything near them is taken up and routed again with the stuck
+  objects first. An object that still cannot have both its window and a free
+  way stops insisting on its window.
+- **Polish.** On each settled state every single-ended object is routed once
+  more with all others fixed, and kept if it is shorter.
+- **Measured feedback.** Lengths in the core are grid lengths. After emission
+  the copper is measured (fillets, fan-outs, vias, stubs of pairs) and the
+  differences go back to the core for `tune_passes` correction passes.
+
+## 4b. Pairs as trunk and stubs (`pair_escape = "stubs"`)
+
+Where a pair's two balls are not neighbours, or lie deep in a BGA field, the
+pair cannot start at its pads. mars looks for **gates**: cells near the pads
+where the pair fits side by side. For each candidate, both stubs are laid
+together on the empty board (one on its shortest way, the other around it, in
+both orders). A gate is kept if both stubs exist and are nearly equal, and
+gates are ranked by the longer stub. The coupled trunk is routed between the
+kept gates, then P and N are routed from the pads to the chosen gate as single
+tracks, and `deskew` adds small bumps to the shorter track.
+
+Judging each ball's reach to a gate on its own was not enough: the first stub
+often takes the only short way, and the second then needs three times the
+length. Laying both is what made the pair stage repeatable on noir.
+
+## Experimental
+
+These exist in the code, are not covered by the tests, and may change or go:
+`mars finish`, the group option `bundle`, `tune_mode = "straighten"`, and the
+`MARS_*` environment variables read by the core (weights and switches used
+while developing the length negotiation).
+
 ## 5. Signal integrity (`mars/fieldsolve.py`, `mars/si.py`, `mars/stitch.py`)
 
 **Field solver.**

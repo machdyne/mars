@@ -16,12 +16,14 @@ KiCad's own DRC stays the final referee; run it as well.
 
 import collections
 import math
+import re
 
 import shapely
 from shapely.geometry import LineString, Point
 from shapely.strtree import STRtree
 
 from .board import Board, arc_sweep
+from .job import _aslist
 
 
 class Report:
@@ -63,6 +65,24 @@ def check(job, board_path, skew_max=1.0):
             pair_of[r.nets[0]] = r.nets[1]
             pair_of[r.nets[1]] = r.nets[0]
     zones = {zi: z.geom for zi, z in enumerate(job.zones, start=1)}
+
+    # ---- nets with more pads than the object connects (a termination beyond the far pad):
+    # lengths, skew, coupling and the pair width rule are taken on the way between the object's
+    # own pads, not on the branch
+    onpath = {}                             # net -> (set of track ids, list of vias) on that way
+    padcount = collections.Counter(p.net for p in b.pads)
+    for r in job.rnets:
+        for k, n in enumerate(r.nets):
+            pads = [e[k] for e in r.pads] if r.is_pair else list(r.pads)
+            if len(pads) == 2 and padcount[n] > 2:
+                way = _way_between(b, n, pads[0], pads[1])
+                if way is not None:
+                    onpath[n] = way
+
+    for r in job.rnets:                     # a pair is measured the same way on both nets
+        if r.is_pair and (r.nets[0] in onpath) != (r.nets[1] in onpath):
+            onpath.pop(r.nets[0], None)
+            onpath.pop(r.nets[1], None)
 
     def rule(cls, g):
         w, c = cls.width, cls.clearance
@@ -111,9 +131,10 @@ def check(job, board_path, skew_max=1.0):
                         kc = id(c) if not isinstance(c, str) else c
                         parent[find(ka)] = find(kc)
     padsets = collections.defaultdict(set)
+    excl = [re.compile(x) for x in _aslist(job.raw.get("exclude_refs", []))] if job.raw.get("exclude_open") else []
     for p in b.pads:
-        if p.net in cls_of:
-            padsets[p.net].add("%s.%s" % (p.ref, p.number))
+        if p.net in cls_of and not any(e.search(p.ref) for e in excl):
+            padsets[p.net].add("%s.%s" % (p.ref, p.number))    # pads this job leaves to a later one
     for n, ps in padsets.items():
         roots = {find(x) for x in ps}
         if len(roots) > 1:
@@ -128,9 +149,10 @@ def check(job, board_path, skew_max=1.0):
             if n not in cls_of or k == "pad":
                 continue
             cls = cls_of[n]
-            if k == "track":
+            if k == "track" and not (n in onpath and id(ref) not in onpath[n][0]):
                 w, c = rule(cls, ref.geom())
-                if ref.width < w - 1e-4 or ref.width > max(cls.width, w) + 1e-4:
+                lo = min(w, cls.layer_width.get(ly, w))      # another impedance width on this layer
+                if ref.width < lo - 1e-4 or ref.width > max(cls.width, w) + 1e-4:
                     rep.add("width", "%s on %s: %.3f mm (rule %.3f)" % (n, ly, ref.width, w))
             for j in tree.query(g.buffer(1.0)):
                 g2, n2, k2, ref2 = lst[j]
@@ -147,7 +169,8 @@ def check(job, board_path, skew_max=1.0):
                     need = max(need, rule(cls_of[n2], g2)[1])
                 if pair_of.get(n) == n2:
                     need = min(cls.gap - 0.005, need)
-                elif n2 in cls_of and not any(z.intersects(g) or z.intersects(g2) for z in zones.values()):
+                elif n2 in cls_of and job.spacing_mode != "soft" and \
+                        not any(z.intersects(g) or z.intersects(g2) for z in zones.values()):
                     sp = job.spacing(cls, cls_of[n2])
                     if sp > need and d < sp - 1e-3:
                         pt = shapely.ops.nearest_points(g, g2)[0]
@@ -207,6 +230,8 @@ def check(job, board_path, skew_max=1.0):
     # ---- lengths
     L = collections.defaultdict(float)
     for t in b.tracks:
+        if t.net in onpath and id(t) not in onpath[t.net][0]:
+            continue
         L[t.net] += t.length()
     si = None
     if any(g.unit == "ps" for g in job.groups) or "si" in job.raw:
@@ -214,8 +239,12 @@ def check(job, board_path, skew_max=1.0):
         si = SI(job, b)
         TT, VV = collections.defaultdict(list), collections.defaultdict(list)
         for t in b.tracks:
+            if t.net in onpath and id(t) not in onpath[t.net][0]:
+                continue
             TT[t.net].append(t)
         for v in b.vias:
+            if v.net in onpath and id(v) not in onpath[v.net][1]:
+                continue
             VV[v.net].append(v)
 
     def rdelay(r):
@@ -231,14 +260,26 @@ def check(job, board_path, skew_max=1.0):
     for gr in job.groups:
         f = rdelay if gr.unit == "ps" else rlen
         lens = {m: f(byid[m]) for m in gr.members}
-        if gr.fixed_ref:
+        if gr.fixed_value is not None:
+            tgt = gr.fixed_value + gr.offset
+        elif gr.fixed_ref:
             fr = []
             for n in gr.fixed_ref:
+                ts, vs = TT[n] if si else None, VV[n] if si else None
+                way = _ref_way(b, n, gr.between) if gr.between else None
+                if way is not None:      # a reference with a branch: the way between the two named parts
+                    ts = [t for t in b.tracks if t.net == n and id(t) in way[0]]
+                    vs = [v for v in b.vias if v.net == n and id(v) in way[1]]
+                elif ts is None:
+                    ts = [t for t in b.tracks if t.net == n and (n not in onpath or id(t) in onpath[n][0])]
                 if gr.unit == "ps":
-                    fr.append(si.net_delay(n, TT[n], VV[n], [p for p in b.pads if p.net == n]))
+                    fr.append(si.net_delay(n, ts, vs, [p for p in b.pads if p.net == n]))
                 else:
-                    fr.append(L[n])
+                    fr.append(sum(t.length() for t in ts))
             tgt = sum(fr) / len(fr) + gr.offset
+        elif gr.trim:
+            from .route import trim_target
+            tgt = trim_target(lens.values(), gr.tolerance) + gr.offset
         else:
             tgt = lens[gr.ref] + gr.offset if gr.ref >= 0 else max(lens.values())
         worst = 0.0
@@ -248,7 +289,9 @@ def check(job, board_path, skew_max=1.0):
             worst = max(worst, abs(l - tgt))
             if abs(l - tgt) > gr.tolerance + 1e-6:
                 rep.add("length", "%s in %s: %.2f %s, target %.2f +/- %.2f" % (byid[m].name, gr.name, l, gr.unit, tgt, gr.tolerance))
-        rep.stats["group " + gr.name] = "target %.2f %s, worst offset %.2f %s" % (tgt, gr.unit, worst, gr.unit)
+        others = [l for m, l in lens.items() if m != gr.ref] or [tgt]
+        rep.stats["group " + gr.name] = "target %.2f %s, worst offset %.2f %s, members %.2f to %.2f" % (
+            tgt, gr.unit, worst, gr.unit, min(others), max(others))
     worst_skew = 0.0
     for r in job.rnets:
         if r.is_pair:
@@ -265,8 +308,8 @@ def check(job, board_path, skew_max=1.0):
         if not r.is_pair:
             continue
         P, N = r.nets
-        tp = [t for t in b.tracks if t.net == P]
-        tn = [t for t in b.tracks if t.net == N]
+        tp = [t for t in b.tracks if t.net == P and (P not in onpath or id(t) in onpath[P][0])]
+        tn = [t for t in b.tracks if t.net == N and (N not in onpath or id(t) in onpath[N][0])]
         coupled = 0.0
         pitch = r.cls.pitch
         for a in tp:
@@ -283,6 +326,99 @@ def check(job, board_path, skew_max=1.0):
         sum(1 for t in b.tracks if t.net in cls_of), sum(1 for t in b.tracks if t.net in cls_of and t.is_arc),
         sum(1 for v in b.vias if v.net in cls_of))
     return rep
+
+
+def _ref_way(b, net, between):
+    """Way of ``net`` between its pads on the two footprints named in ``between`` (regexes)."""
+    import re
+    ends = []
+    for rx in between:
+        ps = [p for p in b.pads if p.net == net and re.search(rx, p.ref)]
+        if len(ps) != 1:
+            return None
+        ends.append(ps[0])
+    return _way_between(b, net, ends[0], ends[1])
+
+
+def _way_between(b, net, pa, pb):
+    """Tracks and vias of ``net`` on the shortest copper way between two of its pads:
+    (set of track ids, set of via ids), or None if the pads are not connected."""
+    import heapq
+    key = lambda x, y: (round(x, 3), round(y, 3))
+    adj = collections.defaultdict(list)             # (x, y, layer) -> [(node, length, track or via)]
+    ends = []
+    for t in b.tracks:
+        if t.net != net:
+            continue
+        g = t.geom()
+        (x0, y0), (x1, y1) = g.coords[0], g.coords[-1]
+        a, c = key(x0, y0) + (t.layer,), key(x1, y1) + (t.layer,)
+        adj[a].append((c, t.length(), t)); adj[c].append((a, t.length(), t))
+        ends += [(x0, y0, a), (x1, y1, c)]
+    # an end that meets nothing exactly: it may sit on another track of the net (a T junction, or a
+    # joint that is off by a few microns but overlaps). The other track is then split at that point.
+    own = [t for t in b.tracks if t.net == net]
+    vias_at = {key(v.x, v.y) for v in b.vias if v.net == net}
+    count = collections.Counter(n for _, _, n in ends)
+    wmin = min([t.width for t in own] or [0.0])
+    loose = [(x, y, n, None) for x, y, n in ends if count[n] == 1 and n[:2] not in vias_at]
+    # a via in the middle of a track joins it there as well
+    loose += [(v.x, v.y, key(v.x, v.y) + (ly,), 1e-3) for v in b.vias if v.net == net for ly in {t.layer for t in own}]
+    for x, y, n, reach in loose:
+        pt = Point(x, y)
+        for t in own:
+            if t.layer != n[2]:
+                continue
+            g = t.geom()
+            (x0, y0), (x1, y1) = g.coords[0], g.coords[-1]
+            a, c = key(x0, y0) + (t.layer,), key(x1, y1) + (t.layer,)
+            # copper overlaps when the end is closer to the other centreline than the two half widths
+            if n in (a, c) or g.distance(pt) > (reach or 0.9 * (t.width + wmin) / 2):
+                continue
+            s_ = g.project(pt) / max(g.length, 1e-12) * t.length()
+            adj[n].append((a, s_, t)); adj[a].append((n, s_, t))
+            adj[n].append((c, t.length() - s_, t)); adj[c].append((n, t.length() - s_, t))
+    for v in b.vias:
+        if v.net != net:
+            continue
+        here = [n for n in list(adj) if n[:2] == key(v.x, v.y)]
+        for i in here:
+            for k in here:
+                if i != k:
+                    adj[i].append((k, 0.0, v))
+    inpad = lambda p: {key(v.x, v.y) for v in b.vias if v.net == net and p.geom.distance(Point(v.x, v.y)) < 1e-3}
+
+    def at(p):
+        vp = inpad(p)                                # a via in the pad: the way may leave on any layer
+        return [n for x, y, n in ends if (n[2] in p.layers and p.geom.distance(Point(x, y)) < 1e-3) or n[:2] in vp]
+    src, dst = at(pa), set(at(pb))
+    if not src or not dst:
+        return None
+    dist, prev, heap = {}, {}, []
+    for n in src:
+        dist[n] = 0.0; heapq.heappush(heap, (0.0, id(n), n))
+    hit = None
+    while heap:
+        d, _, n = heapq.heappop(heap)
+        if d > dist.get(n, 1e30):
+            continue
+        if n in dst:
+            hit = n; break
+        for m, l, obj in adj[n]:
+            if d + l < dist.get(m, 1e30):
+                dist[m] = d + l; prev[m] = (n, obj); heapq.heappush(heap, (d + l, id(m), m))
+    if hit is None:
+        return None
+    ts, vs = set(), set()
+    n = hit
+    while n in prev:
+        n, obj = prev[n]
+        (ts if hasattr(obj, "width") else vs).add(id(obj))
+    # a way that leaves a pad on another layer goes through the via in that pad
+    for p, node in ((pb, hit), (pa, n)):
+        if node[2] not in p.layers:
+            vs |= {id(v) for v in b.vias if v.net == net and key(v.x, v.y) == node[:2]}
+    return ts, vs
 
 
 def _coupled(a, c, pitch, tol=0.002):

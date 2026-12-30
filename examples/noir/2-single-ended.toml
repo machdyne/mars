@@ -1,0 +1,82 @@
+# noir (github.com/machdyne/noir): ECP5 256-ball BGA (U1) and a DDR3 96-ball BGA (U2), 0.8 mm pitch,
+# re-routed for JLCPCB's 6-layer stackup JLC06161H-3313. Run ./run.sh; see README.md.
+# Step 2: the 44 single-ended nets around the pairs, and the CK termination.
+board = "work/noir-pairs.kicad_pcb"
+output = "work/noir-ddr.kicad_pcb"
+seed = 1
+layers = ["F.Cu", "In3.Cu", "B.Cu"]
+grid = 0.05
+tune_passes = 3                 # passes that feed the measured copper back to the router
+reroute_iterations = 150
+iterations = 300
+tune_mode = "inline"            # length windows are part of the negotiation
+length_clean = 30               # settle first; then length changes one net at a time, kept only if the board settles again
+pair_skew_max = 1.2
+length_margin = 0.05            # route to windows 5 % narrower than checked
+spacing_mode = "soft"           # the 0.25 mm signal spacing is kept where there is room; crosstalk is checked
+
+[defaults]
+edge_clearance = 0.3
+hole_to_hole = 0.25
+hole_clearance = 0.2
+via = { size = 0.45, drill = 0.2 }
+
+[footprint.U1]
+via_in_pad = "centre"
+pair_escape = "stubs"
+[footprint.U2]
+via_in_pad = "centre"
+pair_escape = "stubs"
+
+# the strobes from step 1 stay as they are
+[[fixed]]
+nets = ['^/DRAM_[LU]DQS_[PN]$']
+margin = 0.0
+
+[class.data]
+nets = ['^/DRAM_DQ\d+$', '^/DRAM_[LU]DM$']
+width = 0.1267      # 55 ohm on F/B (JLC impedance calculator); In3 tracks are narrowed to 0.1153 by assemble.py
+clearance = 0.15              # hard minimum outside the BGAs
+spacing_same_group = 0.25
+spacing_other_group = 0.25
+zones = { "courtyard:U1" = { width = 0.09, clearance = 0.125 }, "courtyard:U2" = { width = 0.09, clearance = 0.125 } }
+
+[class.addr]
+nets = ['^/DRAM_A\d+$', '^/DRAM_BA\d$', '^/DRAM_(RAS|CAS|WE|CS)#$', '^/DRAM_(CKE|ODT)$', '^/DRAM_RESET#$']
+width = 0.1267      # 55 ohm on F/B (JLC impedance calculator); In3 tracks are narrowed to 0.1153 by assemble.py
+clearance = 0.15              # hard minimum outside the BGAs
+spacing_same_group = 0.25
+spacing_other_group = 0.25
+zones = { "courtyard:U1" = { width = 0.09, clearance = 0.125 }, "courtyard:U2" = { width = 0.09, clearance = 0.125 } }
+
+[class.ckterm]
+nets = ['^/DRAM_CK_[PN]$']
+complete = true     # the pair is routed; this adds the branch from the DDR3 ball to R18/R19
+width = 0.1267      # 55 ohm on F/B (JLC impedance calculator); In3 tracks are narrowed to 0.1153 by assemble.py
+clearance = 0.15              # hard minimum outside the BGAs
+spacing_same_group = 0.25
+spacing_other_group = 0.25
+zones = { "courtyard:U1" = { width = 0.09, clearance = 0.125 }, "courtyard:U2" = { width = 0.09, clearance = 0.125 } }
+
+[[spacing]]
+between = ["data", "addr"]
+gap = 0.3
+
+[[group]]
+name = "byte0"
+nets = ['^/DRAM_DQ[0-7]$', '^/DRAM_LDM$']
+match_to = "/DRAM_LDQS"
+tolerance_ps = 25
+
+[[group]]
+name = "byte1"
+nets = ['^/DRAM_DQ([89]|1[0-5])$', '^/DRAM_UDM$']
+match_to = "/DRAM_UDQS"
+tolerance_ps = 25
+
+[[group]]
+name = "addr"
+nets = ['^/DRAM_A\d+$', '^/DRAM_BA\d$', '^/DRAM_(RAS|CAS|WE|CS)#$', '^/DRAM_(CKE|ODT)$']
+match_to = "/DRAM_CK"
+between = ["^U1$", "^U2$"]     # CK goes on to its termination; the flight is FPGA to DDR3
+tolerance_ps = 130

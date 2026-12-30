@@ -54,6 +54,7 @@ class RuleClass:
     spacing_other: float = 0.0                       # spacing between groups of this class
     parent: str = ""                                 # base class name for per-group subclasses
     rmax: float = 1.0                                # largest fillet radius when rounding
+    layer_width: dict = field(default_factory=dict)  # layer name -> width accepted there by the check
 
     @property
     def pitch(self):
@@ -69,6 +70,13 @@ class RNet:
     nets: tuple                        # (net,) or (P, N)
     pads: list = field(default_factory=list)          # single: [Pad]; pair: [(padP, padN)] per end
 
+    own_id: int = 0                    # static-copper owner (several objects of one net share it)
+    gate: tuple = None                 # pair stub: (layer, x, y, (ux, uy)) where it meets its pair's trunk
+
+    @property
+    def owner(self):
+        return self.own_id or self.id
+
     @property
     def is_pair(self):
         return len(self.nets) == 2
@@ -83,6 +91,10 @@ class Group:
     offset: float = 0.0
     unit: str = "mm"                   # "ps": tolerance/offset are delays
     fixed_ref: tuple = None            # reference nets not routed by the job (existing copper)
+    fixed_value: float = None          # a fixed target (mm or ps) instead of a reference
+    trim: bool = False                 # target "trim": the longest member that is not a long outlier
+    bundle: bool = False               # route the members as a ribbon in a planned corridor
+    between: tuple = None              # two footprint references: a fixed reference with more pads is measured between these
 
 
 class JobError(Exception):
@@ -90,7 +102,7 @@ class JobError(Exception):
 
 
 class Job:
-    def __init__(self, path, board_override=None):
+    def __init__(self, path, board_override=None, only=None):
         self.path = os.path.abspath(path)
         self.dir = os.path.dirname(self.path)
         with open(path, "rb") as f:
@@ -112,6 +124,24 @@ class Job:
         self.seed = int(j.get("seed", 1))
         self.iterations = int(j.get("iterations", 60))
         self.tune_passes = int(j.get("tune_passes", 4))
+        # "plain": meanders after routing, only where there is free room; "negotiate": meanders after
+        # routing may take room from other objects (at most soft_cells grid cells each), which are then
+        # rerouted around them; "inline": length/delay targets are part of the negotiation itself
+        self.tune_mode = j.get("tune_mode", "plain")
+        self.soft_cells = int(j.get("soft_cells", 400))
+        # inline lengths: change lengths only on a conflict-free state, or after this many passes without one (0: every pass)
+        self.length_clean = int(j.get("length_clean", 0))
+        # inline lengths: the router works to windows narrower by this fraction, so the finished copper
+        # (arcs, fan-outs) still lands inside
+        self.length_margin = float(j.get("length_margin", 0.0))
+        # pairs as trunk + stubs: judge gates with both stubs laid together (not each ball's reach alone)
+        self.gate_joint = bool(j.get("gate_joint", True))
+        # added to every clearance between routed objects on the grid. Rounding corners cuts up to
+        # about 0.01 mm off a clearance that is met exactly (the P and N stubs of a pair leave
+        # their gate at exactly the pair gap). Not for jobs with vias in BGA pads: there a track
+        # between two balls has no such margin to give.
+        self.clearance_margin = float(j.get("clearance_margin", 0.0))
+        self.reroute_iterations = int(j.get("reroute_iterations", 25))
         d = j.get("defaults", {})
         self.edge_clearance = float(d.get("edge_clearance", 0.3))
         self.hole_clearance = float(d.get("hole_to_hole", 0.25))
@@ -127,8 +157,22 @@ class Job:
         self.zones = []
         self._zone_index = {}
         self.vias_in_pads = {}
+        # P/N skew a pair may leave at its split ends (mm); the checker allows 1.0 by default
+        self.pair_skew_max = float(j.get("pair_skew_max", 0.5))
+        self.gate_band = tuple(float(v) for v in j.get("gate_band", (1.0, 0.5)))   # gates: at least [0] mm from the pair's balls, within [1] mm of the nearest spot that fits
+        self.gate_reach = float(j.get("gate_reach", 3.0))                           # mm from the pair's balls
+        self.stub_priority = float(j.get("stub_priority", 0.2))   # congestion weight of pair stubs (others make way)
+        self.pair_priority = float(j.get("pair_priority", 1.0))   # < 1: pairs take the direct way, single nets make way
+        self.pair_skew_limit = float(j.get("pair_skew_limit", 1.0))   # mm of P/N skew allowed on the finished board
+        self.keep_nets = set()          # nets whose existing copper stays although they are routed (pair trunks)
+        self.complete_nets = set()        # nets of `complete` classes (partly routed, finished by this job)
+        self.pair_escape = {}
         for ref, opt in j.get("footprint", {}).items():
             self.vias_in_pads[ref] = opt.get("via_in_pad", "no")
+            pe = opt.get("pair_escape", "split" if self.vias_in_pads[ref] == "centre" else "coupled")
+            if pe not in ("split", "coupled", "stubs"):
+                raise JobError("footprint %s: pair_escape must be \"split\", \"coupled\" or \"stubs\"" % ref)
+            self.pair_escape[ref] = pe
         self.keepouts = []
         for k in j.get("keepout", []):
             self.keepouts.append(dict(geom=self._region(k), layers=k.get("layers", self.layers),
@@ -137,12 +181,32 @@ class Job:
         self.rnets = []
         self._build_classes()
         self._build_nets()
+        self.only = set(only) if only else None
+        if self.only:
+            # route only these objects (by name); everything else stays as it is on the board
+            self.rnets = [r for r in self.rnets if r.name in self.only]
+            self.by_name = {r.name: r for r in self.rnets}
         self.groups = self._build_groups()
         self._split_groups()
+        # "hard": spacing rules are keep-outs; "soft": a cost for running inside the spacing band
+        # (routes keep out where they can; mars check then measures the crosstalk that is left)
+        self.spacing_mode = self.raw.get("spacing_mode", "hard")
+        self.spacing_weight = float(self.raw.get("spacing_weight", 0.6))
+        # [[fixed]]: existing copper of nets the job does not route, kept further away (e.g. pairs
+        # routed in an earlier run): margin (mm) on top of the usual clearance
+        self.fixed_margin = []
+        for fx in self.raw.get("fixed", []):
+            self.fixed_margin.append(([re.compile(p_) for p_ in _aslist(fx["nets"])], float(fx.get("margin", 0.1))))
+        # reserve_vias: nets this job does not route whose pads will need a via in the pad later
+        # (e.g. the other balls of a BGA when only its pairs are routed now): the routes keep clear
+        # of a via of the default size at each such pad, on every layer
+        self.reserve_vias = [re.compile(p_) for p_ in _aslist(self.raw.get("reserve_vias", []))]
         self.spacing_rules = {}
         for sp_ in self.raw.get("spacing", []):
             a, b = sp_["between"]
             self.spacing_rules[frozenset((a, b))] = float(sp_["gap"])
+        from . import keep as _keep
+        _keep.compute(self)            # copper of routed nets kept inside `keep` regions, and its cut ends
         a = j.get("area")
         if a:
             self.area = tuple(map(float, a))
@@ -249,6 +313,7 @@ class Job:
                         if "min" in cc and not c.get("zones"):
                             c0 = cc["min"]
                         rc.zones[zi] = (w0, c0)
+            rc.layer_width = {k: float(v) for k, v in c.get("layer_width", {}).items()}
             self.classes[name] = rc
 
     # ---------------------------------------------------------------- nets
@@ -277,16 +342,65 @@ class Job:
                                        % (P, N, len(pp), len(pn)))
                     self.rnets.append(RNet(len(self.rnets) + 1, b, rc, (P, N), ends))
             else:
+                complete = bool(self.raw["class"][name].get("complete", False))
                 for n in members:
                     self._take(taken, n, name)
                     ps = [p for p in pads_of[n] if not any(e.search(p.ref) for e in excl)]
                     if len(ps) < 2:
+                        continue
+                    if complete:
+                        # a net that is partly routed: its copper stays, and every pad not yet
+                        # reached gets one object from the nearest pad that is
+                        comps = self._pad_components(n, ps)
+                        if len(comps) < 2:
+                            continue
+                        main = max(comps, key=len)
+                        own = 0
+                        for comp in comps:
+                            if comp is main:
+                                continue
+                            q = comp[0]
+                            a = min(main, key=lambda m: math.hypot(m.x - q.x, m.y - q.y))
+                            r = RNet(len(self.rnets) + 1, "%s+%s" % (n, q.ref), rc, (n,), [a, q])
+                            own = own or r.id
+                            r.own_id = own
+                            self.rnets.append(r)
+                        self.keep_nets.add(n)
+                        self.complete_nets.add(n)
                         continue
                     self.rnets.append(RNet(len(self.rnets) + 1, n, rc, (n,), ps))
         self.by_name = {r.name: r for r in self.rnets}
         for r in self.rnets:
             for n in r.nets:
                 self.by_name.setdefault(n, r)
+
+    def _pad_components(self, net, pads):
+        """Pads of ``net`` grouped by what the existing copper already connects."""
+        from shapely.geometry import Point
+        items = [(set(p.layers), p.geom, p) for p in pads]
+        every = {t.layer for t in self.board.tracks} | {ly for p in self.board.pads for ly in p.layers}
+        for t in self.board.tracks:
+            if t.net == net:
+                items.append(({t.layer}, t.geom().buffer(t.width / 2), None))
+        for v in self.board.vias:
+            if v.net == net:
+                items.append((every, Point(v.x, v.y).buffer(v.size / 2), None))
+        par = list(range(len(items)))
+
+        def find(i):
+            while par[i] != i:
+                par[i] = par[par[i]]
+                i = par[i]
+            return i
+        for i in range(len(items)):
+            for k in range(i + 1, len(items)):
+                if items[i][0] & items[k][0] and items[i][1].intersects(items[k][1]):
+                    par[find(i)] = find(k)
+        comps = {}
+        for i, (_, _, p) in enumerate(items):
+            if p is not None:
+                comps.setdefault(find(i), []).append(p)
+        return list(comps.values())
 
     def _split_groups(self):
         """Classes with split_groups = true get one subclass per length group (for spacing rules)."""
@@ -303,6 +417,25 @@ class Job:
                                                       layer_cost=dict(c.layer_cost))
                             self.classes[sub.name] = sub
                         r.cls = sub
+
+    def reserved_pads(self):
+        """Pads that get a reserved via site: [(pad, via size, via drill)]."""
+        if not self.reserve_vias:
+            return []
+        routed = {n for r in self.rnets for n in r.nets}
+        # a little more than the via itself, so that a later job may also keep a margin to this job's copper
+        vs = max(c.via_size for c in self.classes.values()) + 2 * float(self.raw.get("reserve_margin", 0.1))
+        vd = max(c.via_drill for c in self.classes.values())
+        return [(p, vs, vd) for p in self.board.pads
+                if p.net and p.net not in routed and self.vias_in_pads.get(p.ref) == "centre"
+                and any(x.search(p.net) for x in self.reserve_vias)]
+
+    def margin_of(self, net):
+        """Extra keep-away (mm) around existing copper of an unrouted net, from [[fixed]]."""
+        for pats, m in self.fixed_margin:
+            if any(p_.search(net) for p_ in pats):
+                return m
+        return 0.0
 
     def spacing(self, a, b):
         """Extra edge spacing between routed copper of classes a and b (outside neck-down zones)."""
@@ -329,6 +462,8 @@ class Job:
             pats = [re.compile(p) for p in _aslist(g["nets"])]
             mem = [r.id for r in self.rnets if any(p.search(r.name) for p in pats)]
             if not mem:
+                if self.only:
+                    continue
                 raise JobError("length group %s matches no routed nets" % g.get("name"))
             ref = -1
             fixed = None
@@ -345,12 +480,25 @@ class Job:
                     ref = r.id
                     if ref not in mem:
                         mem.append(ref)
+            tv = g.get("target_ps", g.get("target"))
+            bundle_ = bool(g.get("bundle", False))
+            trim = tv == "trim"
+            if trim:
+                tv = None
+            if tv is not None and (ref >= 0 or fixed):
+                raise JobError("length group %s: give match_to or a target, not both" % g.get("name"))
             if "tolerance_ps" in g:
+                if "target" in g and g["target"] != "trim":
+                    raise JobError("length group %s: a ps group takes target_ps" % g.get("name"))
                 out.append(Group(g.get("name", "group%d" % len(out)), mem, ref, float(g["tolerance_ps"]),
-                                 float(g.get("offset_ps", 0.0)), "ps", fixed))
+                                 float(g.get("offset_ps", 0.0)), "ps", fixed, None if tv is None else float(tv), trim, bundle_))
+                out[-1].between = tuple(g["between"]) if "between" in g else None
             else:
+                if "target_ps" in g and g["target_ps"] != "trim":
+                    raise JobError("length group %s: a mm group takes target" % g.get("name"))
                 out.append(Group(g.get("name", "group%d" % len(out)), mem, ref, float(g.get("tolerance", 1.0)),
-                                 float(g.get("offset", 0.0)), "mm", fixed))
+                                 float(g.get("offset", 0.0)), "mm", fixed, None if tv is None else float(tv), trim, bundle_))
+                out[-1].between = tuple(g["between"]) if "between" in g else None
         return out
 
 

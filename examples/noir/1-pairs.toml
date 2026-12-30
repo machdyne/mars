@@ -1,0 +1,59 @@
+# noir (github.com/machdyne/noir): ECP5 256-ball BGA (U1) and a DDR3 96-ball BGA (U2), 0.8 mm pitch,
+# re-routed for JLCPCB's 6-layer stackup JLC06161H-3313. Run ./run.sh; see README.md.
+# Step 1: the three differential pairs, on the board without DDR3 routing.
+board = "work/noir-noddr.kicad_pcb"
+output = "work/noir-pairs.kicad_pcb"
+layers = ["F.Cu", "In3.Cu", "B.Cu"]
+clearance_margin = 0.012      # P and N stubs leave their gate at exactly the pair gap; rounding corners needs a little room
+grid = 0.05
+# the single-ended nets are routed in step 2: keep a via site free in each of their balls
+reserve_vias = ['^/DRAM_(DQ\d+|[LU]DM|A\d+|BA\d|RAS#|CAS#|WE#|CS#|CKE|ODT|RESET#)$']
+reserve_margin = 0.0            # the kept via sites need no extra room here: vias sit in the ball centres
+pair_skew_max = 1.2             # stubs of a pair may differ by up to 0.7 x this at a gate; evened out afterwards
+tune_passes = 0
+exclude_refs = ["^R1[89]$"]     # CK termination resistors: the branch to them is routed in step 2
+exclude_open = true             # ... so this job's check does not report those pads as unconnected
+iterations = 100
+tune_mode = "inline"
+spacing_mode = "soft"
+
+[defaults]
+edge_clearance = 0.3
+hole_to_hole = 0.25
+hole_clearance = 0.2
+via = { size = 0.45, drill = 0.2 }
+
+[footprint.U1]
+via_in_pad = "centre"
+pair_escape = "stubs"           # coupled trunk between two gates; P and N from the balls to the gates as single tracks
+[footprint.U2]
+via_in_pad = "centre"
+pair_escape = "stubs"
+
+[class.pair]
+nets = ['^/DRAM_[LU]DQS_[PN]$', '^/DRAM_CK_[PN]$']
+pair_suffix = ["_P", "_N"]
+width = 0.1113                  # 95 ohm differential on F/B (JLC impedance calculator)
+gap = 0.125
+clearance = 0.2
+layers = ["F.Cu", "B.Cu"]
+zones = { "courtyard:U1" = { clearance = 0.125 }, "courtyard:U2" = { clearance = 0.125 } }
+
+# Strobe targets are chosen from what the data nets of each byte can reach (see README.md).
+[[group]]
+name = "ldqs"
+nets = ['^/DRAM_LDQS$']
+target_ps = 104
+tolerance_ps = 3
+
+[[group]]
+name = "udqs"
+nets = ['^/DRAM_UDQS$']
+target_ps = 59
+tolerance_ps = 3
+
+[[group]]
+name = "ck"
+nets = ['^/DRAM_CK$']
+target_ps = 115
+tolerance_ps = 10

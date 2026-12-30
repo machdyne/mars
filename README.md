@@ -11,6 +11,11 @@ corner with a tangent arc. The result is written back into the `.kicad_pcb`.
 nets in two length groups (±2 mm, each matched to its strobe) and 3 coupled pairs.
 Every corner is an arc. Red is F.Cu, yellow In2.Cu, blue B.Cu.*
 
+mars is young. It has routed one real design so far: the DDR3 interface of
+[noir](https://github.com/machdyne/noir), between two 0.8 mm BGAs. The result
+passes the same checks as the board's hand routing, and the hand routing is
+still the better board. See [Hand routing and mars](#hand-routing-and-mars).
+
 ## What it does
 
 - **Negotiated-congestion routing** (PathFinder) on an octilinear grid with
@@ -27,9 +32,20 @@ Every corner is an arc. Red is F.Cu, yellow In2.Cu, blue B.Cu.*
   - Pair vias are entered and left straight.
   - The pairs fan out square to their pads.
   - BGA balls can take vias in the ball centre.
+  - Inside a BGA field, a pair can be a coupled trunk between two gates, with
+    P and N routed from their balls to the gates as single tracks. The shorter
+    track then gets small bumps (`mars deskew`).
 - **Length matching.** Accordion meanders bring each group within its tolerance
   of a reference, such as a strobe pair, or of the longest member. If a member is
   longer than its reference allows, the reference is lengthened instead.
+- **Lengths inside the negotiation.** Where there is no room for meanders, the
+  length windows can shape the routes themselves: a net at the top of its
+  window stays put and the others move, and a net that is too short takes a
+  longer way or another layer.
+- **Finishing partly routed nets,** such as the branch from a memory ball to a
+  termination resistor.
+- **Several seeds.** `mars route --seeds N` routes N times and keeps the best
+  board by the job's own checks.
 - **Arcs everywhere.** Every corner of a routed track gets the largest tangent
   arc that keeps the DRC clearances, up to the class's `rmax`.
 - **Signal integrity, not just completion:**
@@ -64,11 +80,28 @@ make test
 `mars route` prints a summary and the check report. It exits non-zero if
 anything is unrouted or a check fails.
 
+The demo is synthetic, small, and routes in about a minute. It is the place to
+start reading: one job file, one board, every feature of the basic flow.
+
+### A real board
+
+[examples/noir](examples/noir) re-routes the DDR3 interface of noir (ECP5 in a
+256-ball BGA, DDR3 in a 96-ball BGA, 50 nets) for JLCPCB's 6-layer stackup
+JLC06161H-3313. The board is not in this repository. `run.sh` fetches it from
+GitHub, removes its DDR3 routing, routes it in two jobs (the three pairs, then
+the single-ended nets and the clock termination), and checks the result next
+to the original hand routing moved to the same stackup.
+
+```sh
+cd examples/noir && ./run.sh          # needs git, and KiCad's pcbnew module for the last step
+```
+
 Other commands, which also work on boards routed by hand or by another tool:
 
 ```sh
 python3 -m mars si JOB                     # impedance, delay/mm, NEXT/FEXT vs spacing per layer
 python3 -m mars tune JOB BOARD -o OUT      # add meanders until every length/delay group fits
+python3 -m mars deskew JOB BOARD -o OUT    # even out P and N of each pair with small bumps
 python3 -m mars stitch JOB BOARD -o OUT    # return vias and decoupling caps at layer changes
 python3 -m mars check JOB BOARD            # DRC-style, length, crosstalk and return-path report
 ```
@@ -113,19 +146,90 @@ and any DRU rules it could not use.
 - KiCad 7, 8 or 9 board files. mars writes the board back in the same format
   version it read.
 
-## Limitations (v0.1)
+## Hand routing and mars
 
+noir's DDR3 was routed by hand by its designer. `examples/noir` routes it again
+with mars and runs the same checks on both boards, on the same stackup. These
+are the numbers from the run made for the 0.3.0 release (seed 5 of 6 in step 2).
+
+| | hand routing | mars 0.3.0 |
+|---|---|---|
+| KiCad DRC, electrical items | 0 | 0 |
+| data byte 0 to LDQS (limit ±25 ps) | 17.2 ps | 21.2 ps |
+| data byte 1 to UDQS (limit ±25 ps) | 7.8 ps | 15.0 ps |
+| address and control to CK (limit ±130 ps) | 70.3 ps | 100.3 ps |
+| pair P/N skew | 0.12 mm | 0.28 mm |
+| pair length not coupled, CK / LDQS / UDQS | 5.5 / 10.8 / 4.9 mm | 5.3 / 6.1 / 5.7 mm |
+| worst crosstalk estimate (budget 5 %) | 3.3 % | 1.6 % |
+| track length over plane voids | 312 mm | 364 mm |
+| layer changes without a return via | 65 | 67 |
+| vias on the DDR3 nets | 72 | 93 |
+| corners that are not arcs | 554 | 0 |
+| run time | not applicable | about 1.5 hours on two cores |
+
+**Where the hand routing is still better**
+
+- **Timing margin.** Every length group sits closer to its reference. mars
+  gets inside the windows and stops; a person keeps going.
+- **Vias.** 72 against 93. mars changes layer whenever that is the cheapest
+  way through, and does not go back to remove vias afterwards.
+- **Reference planes.** Less track over plane voids, because fewer vias punch
+  fewer holes in the planes and the person looked at the planes while routing.
+- **P/N skew.** The hand-routed pairs are matched more closely. mars leaves
+  0.28 mm on UDQS, where it found no room for a bump.
+- **It works the first time.** In the release run one seed of six met every
+  rule in step 2. The others left one or two data nets 0.4 to 10 ps outside
+  their window, or did not settle. The strobe targets in the job file were
+  found by trial as well.
+
+**Where mars is better**
+
+- **Crosstalk.** About half the worst-case estimate, from spacing the nets out
+  wherever there is room.
+- **Corners.** Every corner is an arc.
+- **LDQS coupling.** The pair is coupled over more of its length.
+- **Rule changes.** Another stackup or another window is a new run, not a new layout.
+
+Both boards pass the checks that decide whether the board can be built and
+will work at 800 Mb/s. On every number that measures margin, the hand routing
+is ahead except crosstalk. If the board were ours to order today, we would
+order the hand-routed one.
+
+## Limitations (v0.3)
+
+- **One real board so far.** noir is the only real design mars has routed from
+  start to finish. KiCad's DRC remains the referee.
+- **The SO-DIMM routing cannot be reproduced yet.** mars grew out of routing a
+  DDR3 SO-DIMM board. That finished routing was made with board-specific steps
+  that are not in this repository, and mars 0.3 does not reproduce it from a
+  job file. The board is not public yet. Treat routing to an SO-DIMM socket as
+  untested.
+- **Results depend on the seed.** On a tight board not every seed meets every
+  length window. Use `--seeds`, and expect a real memory interface to take an
+  hour or more.
+- **The job file still needs an engineer.** Which layers, which targets for
+  the strobes, which nets go first: mars does not plan these. On noir the
+  strobe targets were found by routing the data nets once and reading where
+  they landed.
+- **Vias are not minimised.** mars changes layer more often than a person
+  would.
 - **Grid router.** Memory grows with the routing area divided by the grid
   squared, times the number of routing layers. The demo (70 × 60 mm, 0.05 mm
   grid, 3 layers) peaks at about 110 MB in the core. Use `area = [...]` to route
   only part of a board.
-- **No P/N swaps.** A pair must keep P on the same side at both ends. mars
-  warns when the pads make that impossible.
-- **No split pair escapes.** A pair stays one coupled object up to a launch
-  point in front of its pads. Fine-pitch connector or BGA fields where P and N
-  must thread separately between other pads, such as SO-DIMM sockets, cannot be
-  routed yet. Route those pairs another way and keep them as fixed references;
-  `mars tune` can still tune them.
+- **Pair ends:**
+  - At a connector, a pair's P and N pads must be neighbours. The pair leaves
+    them coupled, from their open side.
+  - A pair whose P and N pads are separated by other pads of a connector cannot
+    be routed yet.
+  - At BGA footprints with vias in the balls, pair ends are split, or the pair
+    is a trunk with stubs (`pair_escape`). The stubs are single tracks, a few
+    millimetres each, and are not coupled.
+  - Where P and N are on opposite sides at the two ends, the pair needs at least
+    one via, which mars turns into a swap via.
+- **Pairs and buses are not planned together.** Pairs are routed first, or in
+  an earlier job, and take direct corridors. On a dense board those can block
+  the channels a length-matched bus needs.
 - **`mars stitch` places capacitors without a schematic.** Add the parts to
   your schematic afterwards; the board footprints are named `CS1`, `CS2`, and so on.
 - **Through vias only.** No blind, buried or micro vias.
@@ -149,8 +253,6 @@ and any DRU rules it could not use.
   - a fixed edge rate.
 
   Simulate critical buses with IBIS models before fabrication.
-- **Tested on synthetic boards.** The tests and demo boards are synthetic; mars
-  has not been tried on many real designs yet. KiCad's DRC remains the referee.
 
 ## Layout
 
@@ -158,7 +260,7 @@ and any DRU rules it could not use.
 core/marscore.c     the C routing core (route and tune phases)
 mars/               Python: KiCad I/O, rules, grid preparation, emission and
                     arc finishing, checks, CLI
-examples/           demo board generator and job
+examples/           demo board generator and job; examples/noir: a real board, fetched by script
 tests/              unit tests and an end-to-end route + check (+ KiCad DRC if available)
 docs/               design notes and job file reference
 ```

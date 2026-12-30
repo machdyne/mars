@@ -64,7 +64,8 @@ def q(s):
 
 
 class Gen:
-    def __init__(self, nbytes=2):
+    def __init__(self, nbytes=2, swap_pairs=False):
+        self.swap_pairs = swap_pairs
         self.nets = [""]
         self.fps = []
         self.nbytes = nbytes
@@ -139,7 +140,8 @@ class Gen:
         # row 0 (odd pins): pairs as P, N neighbours with a ground between pairs; row 1 (even pins): data
         row0 = []
         for p in pairs:
-            row0 += [p + "_N", p + "_P", "GND"]   # order that keeps P on the same side as at the BGA
+            # N, P keeps P on the same side as at the BGA; --swap-pairs reverses it (needs swap vias)
+            row0 += ([p + "_P", p + "_N"] if self.swap_pairs else [p + "_N", p + "_P"]) + ["GND"]
         row0 += sig[len(sig) // 2:]
         row1 = sig[:len(sig) // 2]
         row0 += ["GND"] * (20 - len(row0))
@@ -242,5 +244,5 @@ if __name__ == "__main__":
     nb = 2
     if "--bytes" in sys.argv:
         nb = int(sys.argv[sys.argv.index("--bytes") + 1])
-    sig, pairs = Gen(nb).write(out)
+    sig, pairs = Gen(nb, swap_pairs="--swap-pairs" in sys.argv).write(out)
     print("wrote %s: %d single nets, %d pairs" % (out, len(sig), len(pairs)))

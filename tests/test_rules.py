@@ -31,3 +31,22 @@ def test_dru_subset(tmp_path):
 def test_units():
     assert abs(rules._mm("4mil") - 0.1016) < 1e-9
     assert rules._mm("0.2mm") == 0.2
+
+
+def test_group_fixed_target_and_match_to_conflict(tmp_path):
+    """A group takes either match_to or a fixed target, not both."""
+    import os
+    import subprocess
+    import sys
+    import pytest
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    subprocess.run([sys.executable, os.path.join(root, "examples", "gen_demo.py"), str(tmp_path), "--bytes", "1"], check=True)
+    base = ('board = "demo.kicad_pcb"\noutput = "o.kicad_pcb"\nlayers = ["F.Cu", "B.Cu"]\n'
+            '[class.data]\nnets = [\'^/D\\d+$\']\n[[group]]\nname = "g"\nnets = [\'^/D[0-7]$\']\n')
+    from mars.job import Job, JobError
+    (tmp_path / "a.toml").write_text(base + 'target = 30.0\ntolerance = 1.0\n')
+    j = Job(str(tmp_path / "a.toml"))
+    assert j.groups[0].fixed_value == 30.0
+    (tmp_path / "b.toml").write_text(base + 'target = 30.0\nmatch_to = "/D0"\n')
+    with pytest.raises(JobError):
+        Job(str(tmp_path / "b.toml"))

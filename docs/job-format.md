@@ -19,6 +19,17 @@ lengths are in millimetres.
 | `tune_passes` | `4` | length-matching passes (route, measure, add meanders, repeat) |
 | `seed` | `1` | tie-breaking seed |
 | `exclude_refs` | `[]` | regexes of footprint references whose pads are not terminals |
+| `exclude_open` | `false` | `true`: pads on `exclude_refs` footprints are left for a later job, and this job's check does not report them as unconnected |
+| `tune_mode` | `"plain"` | `"plain"`: route, then add meanders. `"inline"`: length windows are part of the negotiation (see *Lengths inside the negotiation*) |
+| `length_clean` | `0` | with `"inline"`: settle mode. No length work until the board is conflict-free; then one object at a time has its length set and is held while the others make way for up to this many passes. A change is kept only if the board settles again with a better length score. `30` is a good value |
+| `length_margin` | `0.0` | with `"inline"`: the router works to windows narrower by this fraction, so the finished copper still lands inside |
+| `reroute_iterations` | `25` | negotiation passes of each correction pass after the first run |
+| `spacing_mode` | `"hard"` | `"soft"`: spacing rules between classes and groups are a cost, kept where there is room, not a keep-out |
+| `reserve_vias` | `[]` | regexes of nets that a **later** job will route: a via site is kept free in each of their pads on footprints with `via_in_pad = "centre"`, and pairs keep out of the room a track needs to leave those pads |
+| `reserve_margin` | `0.1` | extra radius (mm) kept free around each reserved via site |
+| `pair_skew_max` | `0.5` | P/N skew (mm) a split end may leave; with `pair_escape = "stubs"`, the two stubs of a gate may differ by 0.7 × this |
+| `gate_joint` | `true` | `pair_escape = "stubs"`: judge gates with both stubs laid together (one along its shortest way, the other around it), not by each ball's reach alone |
+| `clearance_margin` | `0.0` | added to every clearance between routed objects on the grid. Rounded corners cut up to about 0.01 mm off a clearance that is met exactly (the stubs of a pair leave their gate at exactly the pair gap). Not for jobs with vias in BGA pads beside routed tracks: a track between two balls has no such margin to give |
 
 ## `[round]`
 
@@ -47,6 +58,7 @@ the corner the router placed, so no angled corner is ever left.
 | key | default | meaning |
 |---|---|---|
 | `via_in_pad` | `"no"` | `"no"`: vias stay off this footprint's pads. `"centre"`: a via may sit exactly in a pad's centre (BGA balls). `"any"`: no restriction. |
+| `pair_escape` | `"split"` with `via_in_pad = "centre"`, else `"coupled"` | how a pair ends at this footprint. `"coupled"`: the pair arrives square to its two pads from their open side and fans in. `"split"`: the pair may arrive from any direction within about a ball pitch, and P and N each find their own way to their pad, one around the other's ball if needed. A split end does not fix which side P is on, so it also takes the place of a P/N swap. `"stubs"`: a coupled trunk between gates, P and N routed to the gates as single tracks afterwards (see *Pairs*). |
 
 ## `[class.NAME]`
 
@@ -71,6 +83,8 @@ an obstacle.
 | `split_groups` | `true`: every length group gets its own subclass (`data/byte0`, ...), so spacing rules can tell groups apart |
 | `spacing_same_group`, `spacing_other_group` | extra edge spacing within one group / between groups of this class (outside neck-down zones) |
 | `zones` | `{ "courtyard:U1" = { width = 0.1, clearance = 0.1 } }`: rules inside a region |
+| `layer_width` | `{ "In3.Cu" = 0.115 }`: `mars check` accepts this width on that layer (the same impedance needs another width on an inner layer). The router lays the class `width` everywhere; narrow the tracks of that layer afterwards, as `examples/noir/assemble.py` does |
+| `complete` | `true`: the nets of this class are partly routed already. Their copper stays, and every pad the copper does not reach yet gets one object from the nearest pad that is connected (a termination resistor behind a memory ball, for example) |
 
 Where each value comes from, first match wins:
 
@@ -95,9 +109,41 @@ DRU rules whose condition names a courtyard, like
 
 Pairs are declared through a class's `pair_suffix`. For each pair, mars
 matches the P and N pads by footprint: each footprint must have the same
-number of P and N pads, and the two pads of an end are the nearest ones. The
-P pad must be on the same side of the pair at both ends, because mars does
-not swap P and N.
+number of P and N pads, and the two pads of an end are the nearest ones. 
+If P is on one side of the pair at one end and on the other side at the
+other end, the pair needs at least one via: mars makes its last via a **swap
+via**. The two vias then sit on the pair's centreline, one behind the other;
+on the first layer P runs past the rear via to the front one, and on the
+second layer N runs from the rear via past the front one. Both tracks make the
+same detour, so the swap adds no skew. The core keeps the run into and out of
+every pair via straight for long enough to make any of them a swap via.
+
+At a footprint with `pair_escape = "split"` (the default at BGA footprints
+with `via_in_pad = "centre"`), the pair may end anywhere on a ring around its
+two pads, and P and N each find their own way to their pad. The core only
+accepts arrivals from which the two fans, taken straight, cross neither each
+other nor the other track, and whose estimated P/N skew (the fans plus the
+pair's concentric corners) stays within `pair_skew_max`. If the emitter still
+finds no legal fan, that arrival is withdrawn and the pair is routed again.
+
+At a footprint with `pair_escape = "stubs"`, the pair is routed as a coupled **trunk** between
+two **gates**, and P and N are routed from their pads to the gate afterwards as single tracks
+(the stubs). This is for BGAs where a pair's balls are not side by side, or sit deep in the
+field. Gates are cells near the pads where the pair fits side by side and both stubs, laid
+together, come out short and about equal. Afterwards the shorter track of each pair gets small
+bumps until the P/N skew is inside `pair_skew_limit`. When the pair is in a length group with
+`tune_mode = "inline"`, the trunks are routed again (up to 12 rounds) with the measured stubs
+counted, and the best round is kept: fewest clearance and skew faults first, then closest to the
+targets.
+
+`mars deskew JOB BOARD -o OUT --limit 0.1` evens out the pairs of any routed board the same
+way. A pair net that goes on beyond the pair's pads (to a termination) is measured and bumped
+only between those pads.
+
+| top-level key | default | meaning |
+|---|---|---|
+| `pair_skew_max` | `0.5` | P/N skew (mm) a split end may leave, estimated in the core |
+| `pair_skew_limit` | `1.0` | skew above which the de-skew step after `"stubs"` pairs adds bumps to the shorter track |
 
 ## `[[group]]`
 
@@ -105,7 +151,9 @@ not swap P and N.
 |---|---|
 | `name` | label |
 | `nets` | regexes matched against routing-object names (net names; a pair's base name, e.g. `/DQS0`) |
-| `match_to` | optional reference (net or pair base name); default: the longest member |
+| `match_to` | optional reference (net or pair base name); default: the longest member. A reference this job does not route is measured on the board's existing copper |
+| `between` | `["^U1$", "^U2$"]`: a reference with more than two pads (a clock that goes on to its termination) is measured on the copper between its pads on these two footprints |
+| `target`, `target_ps` | a fixed target (mm, or ps for a delay group) instead of a reference, e.g. to route a bus to lengths that a pair routed separately is tuned to afterwards |
 | `tolerance` | ± window around the target |
 | `offset` | target = reference length + offset |
 | `tolerance_ps`, `offset_ps` | match **delay** instead of length. Each track counts at its layer's field-solved delay per mm, vias add their barrel delay, and package pin delays are included. Needs a stackup in the board. |
@@ -115,6 +163,27 @@ copper on the input board is then the reference.
 
 Lengths are track lengths from pad to pad (arcs included, via barrels not
 included). For a pair, the length is the mean of P and N.
+
+## Lengths inside the negotiation
+
+With `tune_mode = "inline"` the length windows shape the routes while they are negotiated:
+
+- **Budget.** Way beyond the top of an object's window costs like crossing another object. An
+  object at its limit stays in conflict, and the objects with room are the ones that move.
+- **Floor.** Arriving below the bottom of the window costs the same way, so a short object takes
+  a longer way (another layer, the far side of a pad) while the board is still moving. An object
+  whose shortest possible way is below its window gets one detour disc on the middle of that way,
+  sized on the empty board: all layers (go round), or the pads' layer only (go under).
+- **Growing weight.** Each pass an object ends outside its window, its length weighs more, as
+  history does for contested cells. An object that is stuck in conflict over it gives up.
+- **Settle mode** (`length_clean`): see the top-level table. On each settled state every
+  single-ended object is also routed again with everything else fixed and kept if shorter.
+- **Correction passes** (`tune_passes`): the finished copper is measured (arcs, fan-outs, vias)
+  and the differences are fed back to the router.
+
+`mars route JOB --seeds N --parallel K` routes with N seeds and keeps the best board by the job's
+own checks; it stops starting new seeds once one passes. On a tight board not every seed meets
+every window.
 
 ## `[[spacing]]`
 

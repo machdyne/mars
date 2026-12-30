@@ -1,0 +1,83 @@
+# noir (github.com/machdyne/noir): the original hand routing, retargeted to JLC06161H-3313 by
+# `assemble.py --hand` (same centrelines, JLC widths). Same checks as check.toml; the pairs here are
+# 0.125 mm tracks at the original 0.275 mm pitch.
+board = "work/hand/noir.kicad_pcb"
+layers = ["F.Cu", "In3.Cu", "B.Cu"]
+grid = 0.05
+exclude_refs = ["^R1[89]$"]     # the pairs are U1 to U2; the CK branch to R18/R19 is not part of the pair
+spacing_mode = "soft"
+
+[si]
+planes = ["In1.Cu", "In2.Cu", "In4.Cu"]
+rise_time_ps = 300
+driver_ohm = 40
+xtalk_max = 0.05
+
+[defaults]
+edge_clearance = 0.3
+hole_to_hole = 0.25
+hole_clearance = 0.2
+via = { size = 0.45, drill = 0.2 }
+
+[footprint.U1]
+via_in_pad = "centre"
+pair_escape = "stubs"
+[footprint.U2]
+via_in_pad = "centre"
+pair_escape = "stubs"
+
+[class.pair]
+nets = ['^/DRAM_[LU]DQS_[PN]$', '^/DRAM_CK_[PN]$']
+pair_suffix = ["_P", "_N"]
+width = 0.125
+gap = 0.15
+clearance = 0.12
+layers = ["F.Cu", "B.Cu"]
+zones = { "courtyard:U1" = { clearance = 0.125 }, "courtyard:U2" = { clearance = 0.125 } }
+
+[class.data]
+nets = ['^/DRAM_DQ\d+$', '^/DRAM_[LU]DM$']
+width = 0.1267
+layer_width = { "In3.Cu" = 0.1153 }
+clearance = 0.12
+spacing_same_group = 0.25
+spacing_other_group = 0.25
+zones = { "courtyard:U1" = { width = 0.09, clearance = 0.125 }, "courtyard:U2" = { width = 0.09, clearance = 0.125 } }
+
+[class.addr]
+nets = ['^/DRAM_A\d+$', '^/DRAM_BA\d$', '^/DRAM_(RAS|CAS|WE|CS)#$', '^/DRAM_(CKE|ODT)$', '^/DRAM_RESET#$']
+width = 0.1267
+layer_width = { "In3.Cu" = 0.1153 }
+clearance = 0.12
+spacing_same_group = 0.25
+spacing_other_group = 0.25
+zones = { "courtyard:U1" = { width = 0.09, clearance = 0.125 }, "courtyard:U2" = { width = 0.09, clearance = 0.125 } }
+
+[[spacing]]
+between = ["pair", "data"]
+gap = 0.3
+[[spacing]]
+between = ["pair", "addr"]
+gap = 0.3
+[[spacing]]
+between = ["data", "addr"]
+gap = 0.3
+
+[[group]]
+name = "byte0"
+nets = ['^/DRAM_DQ[0-7]$', '^/DRAM_LDM$']
+match_to = "/DRAM_LDQS"
+tolerance_ps = 25
+
+[[group]]
+name = "byte1"
+nets = ['^/DRAM_DQ([89]|1[0-5])$', '^/DRAM_UDM$']
+match_to = "/DRAM_UDQS"
+tolerance_ps = 25
+
+[[group]]
+name = "addr"
+nets = ['^/DRAM_A\d+$', '^/DRAM_BA\d$', '^/DRAM_(RAS|CAS|WE|CS)#$', '^/DRAM_(CKE|ODT)$']
+match_to = "/DRAM_CK"
+between = ["^U1$", "^U2$"]
+tolerance_ps = 130

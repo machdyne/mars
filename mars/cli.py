@@ -16,6 +16,9 @@ def main(argv=None):
     r.add_argument("--board", help="input board (default: the job's 'board')")
     r.add_argument("--work", help="keep intermediate files in this directory")
     r.add_argument("--no-check", action="store_true", help="skip the checks after routing")
+    r.add_argument("--seed", type=int, help="random seed (default: the job's 'seed')")
+    r.add_argument("--seeds", type=int, default=1, help="route with this many seeds (from the seed on) and keep the best board; stops at the first that passes the checks")
+    r.add_argument("--parallel", type=int, default=1, help="with --seeds: how many to run at a time")
     c = sub.add_parser("check", help="check a routed board against the job's rules")
     c.add_argument("job")
     c.add_argument("board", nargs="?", help="board to check (default: the job's output)")
@@ -31,6 +34,16 @@ def main(argv=None):
     tn.add_argument("board")
     tn.add_argument("-o", "--output", required=True)
     tn.add_argument("--max-ref-shift", type=float, default=60.0, help="most a group reference may be lengthened (ps or mm)")
+    fi = sub.add_parser("finish", help="bring a routed board into its length windows (tune, reroute long/short members)")
+    fi.add_argument("job")
+    fi.add_argument("board")
+    fi.add_argument("-o", "--output", required=True)
+    fi.add_argument("--rounds", type=int, default=4)
+    ds = sub.add_parser("deskew", help="even out P and N of routed pairs with small bumps on the shorter track")
+    ds.add_argument("job")
+    ds.add_argument("board")
+    ds.add_argument("-o", "--output", required=True)
+    ds.add_argument("--limit", type=float, default=0.1, help="skew left alone (mm)")
     x = sub.add_parser("si", help="field-solver table: impedance, delay and crosstalk per layer")
     x.add_argument("job")
     x.add_argument("--width", type=float, help="track width (default: each class's width)")
@@ -47,6 +60,11 @@ def main(argv=None):
             if a.output:
                 import os
                 job.output = os.path.abspath(a.output)
+            if a.seed is not None:
+                job.seed = a.seed
+            if a.seeds > 1:
+                from .seeds import route_seeds
+                return route_seeds(a, job)
             s = route(job, workdir=a.work)
             if not a.no_check:
                 rep = check(Job(a.job, board_override=a.board), job.output)
@@ -55,7 +73,12 @@ def main(argv=None):
             return 0 if not s["unrouted"] else 1
         if a.cmd == "check":
             from .check import check
-            job = Job(a.job)
+            try:
+                job = Job(a.job)
+            except FileNotFoundError:
+                if not a.board:
+                    raise
+                job = Job(a.job, board_override=a.board)      # the job's own board is not there (yet)
             rep = check(job, a.board or job.output)
             txt = rep.text()
             print(txt)
@@ -69,6 +92,15 @@ def main(argv=None):
             for net, x, y, lc, need, kind in r["left"]:
                 print("  not served: %s at (%.2f, %.2f) %s needs %s" % (net, x, y, lc, need))
             return 0 if not r["left"] else 1
+        if a.cmd == "finish":
+            from .finish import finish
+            sc = finish(a.job, a.board, a.output, rounds=a.rounds)
+            return 0 if sc[0] == 0 and sc[1] == 0 else 1
+        if a.cmd == "deskew":
+            from .boardtune import deskew_board
+            job = Job(a.job, board_override=a.board)
+            deskew_board(job, a.board, a.output, limit=a.limit, log=print)
+            return 0
         if a.cmd == "tune":
             from .boardtune import tune_board
             job = Job(a.job)

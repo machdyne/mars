@@ -88,6 +88,11 @@ class Tuner:
                 if geom.distance(g) < own_gap - 1e-4:
                     return False
                 continue
+            if onet is not None and onet == getattr(self, "partner", {}).get(next(iter(nets))):
+                # de-skewing one track of a pair: its partner stays at the pair gap
+                if geom.distance(g) < cls.gap_keep - 1e-4:
+                    return False
+                continue
             need = cls.clearance
             oc_cls = self.cls_of.get(onet)
             if oc_cls is not None:
@@ -141,7 +146,7 @@ class Tuner:
         rr = min(pitch / 4 - 1e-3, cls.rmax)       # fillet radius of the tooth corners
         if r.is_pair:
             rr = max(rr, o + 0.03)
-        margin = rr + 0.3 + hw                     # keep away from the segment ends (fillets of the route)
+        margin = rr + getattr(cls, "end_margin", 0.3) + hw                     # keep away from the segment ends (fillets of the route)
         usable = L - 2 * margin
         if usable < pitch:
             return None
@@ -211,8 +216,9 @@ class Tuner:
     def straight_runs(self, r):
         """Candidate straight runs: single tracks, or P/N pairs of parallel segments of the same span."""
         if not r.is_pair:
-            return [[t] for t in sorted((t for t in self.b.tracks if t.net == r.nets[0] and not t.is_arc),
-                                        key=lambda t: -t.length())]
+            flight = getattr(self, "flight", None)     # de-skew: only copper between the pair's own pads counts
+            return [[t] for t in sorted((t for t in self.b.tracks if t.net == r.nets[0] and not t.is_arc and
+                                         (flight is None or flight(t))), key=lambda t: -t.length())]
         P, N = r.nets
         tp = [t for t in self.b.tracks if t.net == P and not t.is_arc and t.length() > 0.5]
         tn = [t for t in self.b.tracks if t.net == N and not t.is_arc and t.length() > 0.5]
@@ -239,7 +245,30 @@ class Tuner:
         return out
 
     def lengthen(self, r, need, unit):
-        """Insert meanders until ``need`` is added (approximately). Returns what was added."""
+        """Insert meanders until ``need`` is added (approximately). Returns what was added.
+        A single net that still lacks a little after the regular meanders gets small bumps
+        (legs two widths apart, close to corners): they fit runs of little more than 1 mm."""
+        added = self._lengthen(r, need, unit)
+        tol = 0.5 * (1.0 if unit == "ps" else 0.15)
+        if added < need - tol and not r.is_pair and getattr(r.cls, "end_margin", 0.3) > 0.1:
+            import copy
+            from .job import RNet
+            sc = copy.copy(r.cls)
+            sc.meander_gap = min(sc.meander_gap, max(2 * sc.width, 0.2))
+            sc.end_margin = 0.1
+            r2 = RNet(r.id, r.name, sc, r.nets, r.pads)
+            r2.own_id = r.own_id
+            saved = {n: self.cls_of.get(n) for n in r.nets}
+            for n in r.nets:
+                self.cls_of[n] = sc
+            try:
+                added += self._lengthen(r2, need - added, unit)
+            finally:
+                for n, c in saved.items():
+                    self.cls_of[n] = c
+        return added
+
+    def _lengthen(self, r, need, unit):
         added = 0.0
         for it in range(16):
             if added >= need - 0.5 * (1.0 if unit == "ps" else 0.15):
@@ -270,6 +299,58 @@ class Tuner:
             if done is not True and it >= 1:
                 break
         return added
+
+    def deskew(self, r, limit):
+        """Lengthen the shorter track of pair ``r`` with small meanders on its outer side until
+        the P/N skew is within ``limit`` (mm). Returns (skew before, skew after)."""
+        import copy
+        from .job import RNet
+        from .check import _way_between
+
+        def flight_len(k):
+            # a net that goes on beyond the pair's pads (termination): the way between those pads
+            n = r.nets[k]
+            pads = [e[k] for e in r.pads]
+            way = _way_between(self.b, n, pads[0], pads[-1]) if len(pads) >= 2 and sum(1 for p in self.b.pads if p.net == n) > 2 else None
+            if way is None:
+                return sum(t.length() for t in self.b.tracks if t.net == n), None
+            return sum(t.length() for t in self.b.tracks if id(t) in way[0]), way[0]
+        (l0, w0), (l1, w1) = flight_len(0), flight_len(1)
+        if (w0 is None) != (w1 is None):
+            l0, l1 = (sum(t.length() for t in self.b.tracks if t.net == n) for n in r.nets)
+            w0 = w1 = None
+        d = l0 - l1
+        if abs(d) <= limit:
+            return d, d
+        wshort = w1 if d > 0 else w0
+        short, other = (r.nets[1], r.nets[0]) if d > 0 else (r.nets[0], r.nets[1])
+        sc = copy.copy(r.cls)
+        sc.pair = False
+        sc.gap_keep = r.cls.gap - 0.004
+        sc.gap = 0.0
+        # a skew bump is one small tooth of a single track: its legs only need the pair's own gap
+        sc.meander_gap = max(r.cls.gap, 2 * r.cls.width)
+        sc.clearance = min(sc.clearance, sc.meander_gap)
+        sc.end_margin = 0.1
+        # small corners, so that the smallest tooth adds no more than what is missing
+        sc.rmax = min(sc.rmax, max(0.04, min(0.1, (abs(d) - 0.4 * limit - 0.1) / 2.28)))
+        r2 = RNet(-r.id, short, sc, (short,), [])
+        self.partner = {short: other}
+        self.cls_of_saved = self.cls_of.get(short)
+        self.cls_of[short] = sc
+        before = sum(t.length() for t in self.b.tracks if t.net == short)
+        if wshort is not None:
+            # bumps go on the flight only; a track that replaces a flight track is on the flight too
+            others = {id(t) for t in self.b.tracks if t.net == short and id(t) not in wshort}
+            self.flight = lambda t: id(t) not in others
+        try:
+            self.lengthen(r2, abs(d) - 0.4 * limit, "mm")
+        finally:
+            self.flight = None
+        self.cls_of[short] = self.cls_of_saved
+        self.partner = {}
+        added = sum(t.length() for t in self.b.tracks if t.net == short) - before
+        return d, d - added if d > 0 else d + added
 
     def _replace(self, segs, tracks):
         ids = {id(s) for s in segs}
@@ -305,7 +386,10 @@ class Tuner:
             unit = gr.unit
             mem = [byid[m] for m in gr.members if m != gr.ref]
             vals = {r.id: self.metric(r, unit) for r in mem}
-            if gr.fixed_ref:
+            if gr.fixed_value is not None:
+                ref_val = gr.fixed_value
+                refobj = None
+            elif gr.fixed_ref:
                 fr = []
                 for n in gr.fixed_ref:
                     ts = [t for t in self.b.tracks if t.net == n]
@@ -318,12 +402,19 @@ class Tuner:
             elif gr.ref >= 0:
                 refobj = byid[gr.ref]
                 ref_val = self.metric(refobj, unit)
+            elif gr.trim:
+                from .route import trim_target
+                refobj = None
+                ref_val = trim_target(vals.values(), gr.tolerance)
             else:
                 refobj = None
                 ref_val = max(vals.values())
             tol = gr.tolerance
             off = {k: v - (ref_val + gr.offset) for k, v in vals.items()}
-            hi = max(off.values())
+            # the reference follows the longest member that is not a long outlier (those are
+            # rerouted shorter by mars finish, not chased with the reference)
+            from .route import trim_target
+            hi = trim_target(off.values(), tol) if refobj is not None else max(off.values())
             shift = 0.0
             if hi > tol * aim and refobj is not None:
                 shift = min(hi - tol * aim, max_ref_shift)
@@ -371,3 +462,18 @@ def tune_board(job, board_path, out_path, log=print, max_ref_shift=60.0, aim=0.6
     rep = tu.run(max_ref_shift=max_ref_shift, aim=aim)
     b.save(out_path)
     return rep
+
+
+def deskew_board(job, board_path, out_path, limit=1.0, log=print):
+    """Bring every pair of the job within ``limit`` mm of P/N skew on a routed board."""
+    b = Board(board_path)
+    tu = Tuner(job, b, log=log)
+    res = []
+    for r in job.rnets:
+        if r.is_pair:
+            before, after = tu.deskew(r, limit * 0.7)
+            if before != after:
+                log("  %s: P/N skew %.2f -> %.2f mm" % (r.name, before, after))
+            res.append((r.name, before, after))
+    b.save(out_path)
+    return res
