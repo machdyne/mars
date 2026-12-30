@@ -56,6 +56,8 @@
   when an object cannot be routed.
 - **Example:** `examples/noir` re-routes the DDR3 of the open-hardware noir
   board and compares the result with its hand routing.
+- **AGENTS.md:** the procedure for an AI agent asked to route a board, and a
+  prompt to paste in the README.
 - **Licence:** 0BSD (was the Lone Dynamics Open License).
 
 ## 0.2.0

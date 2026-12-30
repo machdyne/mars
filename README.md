@@ -106,6 +106,32 @@ python3 -m mars stitch JOB BOARD -o OUT    # return vias and decoupling caps at 
 python3 -m mars check JOB BOARD            # DRC-style, length, crosstalk and return-path report
 ```
 
+## Using mars through an AI agent
+
+mars has no GUI, and a job file takes some care to write. If you work with a
+coding agent that can run commands, give it your KiCad project and paste this:
+
+```text
+Route nets on my KiCad board with mars (https://github.com/machdyne/mars).
+Clone the repo and follow AGENTS.md in it.
+
+Board: <path to the .kicad_pcb; the .kicad_pro and .kicad_dru are next to it>
+Route: <which nets, between which parts, e.g. "the DDR3 nets between U1 and U2">
+Fab and stackup: <e.g. JLCPCB 6-layer JLC06161H-3313>
+Layers for these nets: <e.g. F.Cu, In3.Cu, B.Cu>
+Widths and vias: <from the fab's impedance calculator; via size; vias in BGA pads yes/no>
+Timing: <groups, what each is matched to, tolerance>
+
+Work on a copy of the board. Before routing, ask me about anything above that
+is missing. When done, show me a picture of the result, the mars check report
+and KiCad's DRC result, and tell me plainly what did not pass.
+```
+
+[AGENTS.md](AGENTS.md) is the procedure the agent follows: what to ask, how to
+write and verify the job, which options matter, what mars cannot do, and what
+to report. The result is still yours to review in KiCad before you order
+boards.
+
 ## A job file
 
 ```toml
@@ -263,6 +289,7 @@ mars/               Python: KiCad I/O, rules, grid preparation, emission and
 examples/           demo board generator and job; examples/noir: a real board, fetched by script
 tests/              unit tests and an end-to-end route + check (+ KiCad DRC if available)
 docs/               design notes and job file reference
+AGENTS.md           procedure for an AI agent asked to route a board with mars
 ```
 
 ## License
