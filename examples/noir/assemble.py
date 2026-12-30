@@ -63,7 +63,8 @@ def seg(m):
     count[(w, nw)] = count.get((w, nw), 0) + 1
     return re.sub(r"\(width [\d.]+\)", "(width %g)" % nw, line)
 
-s = re.sub(r"^\s*\((?:segment|arc) .*$", seg, s, flags=re.M)
+# a segment or arc with its fields, written on one line (KiCad) or one field per line (mars)
+s = re.sub(r"\((?:segment|arc)\s(?:[^()]|\([^()]*\))*\)", seg, s)
 # one via per spot and net (a branch from a pad that already has a via)
 seen, keep = set(), []
 for line in s.split("\n"):
