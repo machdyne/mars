@@ -67,6 +67,11 @@ file.
 - **Length matching.** Where there is room beside the tracks (a bus to a
   connector), the default meanders after routing work. Between two BGAs there
   is no room: use `tune_mode = "inline"` with `length_clean = 30`.
+- **A bus that fans out of a fine-pitch connector** (an SO-DIMM socket): a net
+  that must get longer has no room to do it inside the fan-out. Set
+  `length_fill` (1 to 1.6) on the job so the negotiation may leave members
+  below their window, then run `mars tune JOB BOARD -o OUT`, which adds the
+  meanders where there is room, and check that board.
 - **Delay or length.** If the nets use layers with different velocity (outer
   and inner layers), match in ps (`tolerance_ps`) and add an `[si]` section.
 - **Neck-downs.** Tracks inside a BGA courtyard usually need a narrower width
@@ -85,7 +90,8 @@ file.
   layer is applied afterwards (see `examples/noir/assemble.py`).
 - Minimise vias, or plan reference planes. Check return paths in the report
   and use `mars stitch` if the person wants return vias.
-- Routing to an SO-DIMM socket is untested.
+- Routing to an SO-DIMM socket has been done on one board that is not public
+  (see the README); expect to try several seeds.
 - Simulation. The crosstalk and delay figures are estimates.
 
 ## When it does not pass
@@ -100,6 +106,12 @@ file.
   the reference target (see Strobe targets).
 - **Clearance findings between P and N of a pair at its gate:**
   `clearance_margin = 0.012` in the pair job.
+- **A long run stopped or was interrupted:** every better state is in
+  `WORK/checkpoint.txt`; `mars route JOB --work WORK --from-checkpoint` makes
+  a board from it. `WORK/core.log` has the log so far.
+- **Two vias too close in KiCad on a layer the job does not route on:** the
+  rule area that narrows the clearance covers the routing layers only. Set
+  `via_clearance` under `[defaults]` to the board's own clearance.
 - **KiCad reports something mars check does not:** KiCad is right. Find out
   which rule mars did not know (`mars info`) and put it in the job.
 

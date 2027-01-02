@@ -17,6 +17,7 @@ def main(argv=None):
     r.add_argument("--work", help="keep intermediate files in this directory")
     r.add_argument("--no-check", action="store_true", help="skip the checks after routing")
     r.add_argument("--seed", type=int, help="random seed (default: the job's 'seed')")
+    r.add_argument("--from-checkpoint", action="store_true", help="with --work DIR of a run that was stopped: go on from DIR/checkpoint.txt instead of routing again")
     r.add_argument("--seeds", type=int, default=1, help="route with this many seeds (from the seed on) and keep the best board; stops at the first that passes the checks")
     r.add_argument("--parallel", type=int, default=1, help="with --seeds: how many to run at a time")
     c = sub.add_parser("check", help="check a routed board against the job's rules")
@@ -65,7 +66,7 @@ def main(argv=None):
             if a.seeds > 1:
                 from .seeds import route_seeds
                 return route_seeds(a, job)
-            s = route(job, workdir=a.work)
+            s = route(job, workdir=a.work, checkpoint=a.from_checkpoint)
             if not a.no_check:
                 rep = check(Job(a.job, board_override=a.board), job.output)
                 print(rep.text())
@@ -132,6 +133,9 @@ def main(argv=None):
         if a.cmd == "info":
             job = Job(a.job)
             print("board %s, routing layers %s, grid %.3f mm" % (job.board_path, ", ".join(job.layers), job.grid))
+            print("holes: hole to hole %.3f, copper to hole %.3f; via to track %s; board edge %.3f" % (
+                job.hole_clearance, job.hole_copper,
+                ("%.3f" % job.via_track_clearance) if job.via_track_clearance else "class clearance", job.edge_clearance))
             for c in job.classes.values():
                 print("class %s: width %.3f, clearance %.3f, via %.3f/%.3f, layers %s%s" % (
                     c.name, c.width, c.clearance, c.via_size, c.via_drill, [job.layers[l] for l in c.layers],

@@ -192,9 +192,17 @@ def build(job, workdir, log=print):
             continue
         own = owner_of.get(v.net, 0)
         mg = job.margin_of(v.net) if own == 0 else 0.0
+        # a via-to-track clearance above the class clearances: the kept via looks that much bigger
+        mg += max(0.0, job.via_track_clearance - min((c.clearance for c in job.classes.values()), default=0.0))
         f = lambda X, Y, v=v, mg=mg: np.hypot(X - v.x, Y - v.y) - v.size / 2 - mg
-        for fl in fields + [allcu]:
-            add(fl, _disc(v.x, v.y, v.size / 2), f, own)
+        for fl in fields:
+            add(fl, _disc(v.x, v.y, v.size / 2 + mg), f, own)
+        # in the field new vias are tested against, a kept via is also bigger by what the via-to-via
+        # clearance asks beyond the smallest clearance a new via may be held to
+        mv = mg + max(0.0, job.via_clearance - min((min([c.clearance] + [k for _, k in c.zones.values()])
+                                                        for c in job.classes.values()), default=0.0))
+        fv = lambda X, Y, v=v, mv=mv: np.hypot(X - v.x, Y - v.y) - v.size / 2 - mv
+        add(allcu, _disc(v.x, v.y, v.size / 2 + mv), fv, own)
         # hole to hole holds between vias of one net too: a kept via of a net that is being
         # completed counts as anybody's hole, unless it sits in one of the net's pads (the new
         # track has to be able to leave that pad)
@@ -363,6 +371,10 @@ def write_classes(job, classes, wd):
         # pairs: track offset from the centreline, and the P/N skew a split end may leave
         f.write(" ".join("%.9g" % (c.pitch / 2 if c.pair else 0.0) for c in classes) + "\n")
         f.write("%.6g\n" % job.pair_skew_max)
+        # via to track clearance (0: only the class clearances)
+        f.write("%.9g\n" % job.via_track_clearance)
+        # via to via clearance (0: class and zone clearances)
+        f.write("%.9g\n" % job.via_clearance)
 
 
 def write_delays(job, classes, wd, log=print):
@@ -423,6 +435,12 @@ def write_nets(job, g, classes, wd, log=print, fields=None, holes=None, allcu=No
                     # (static copper only), on any of its layers
                     cells, dm = [], 0
                     R = job.gate_reach
+                    kend = len(terms)
+                    loose_end = bool(getattr(r, "loose", None) and r.loose[kend])
+                    etaps = list(r.taps[kend]) if loose_end and r.taps else []
+                    if etaps:
+                        # the gate must also be near the taps (terminations): widen the window to them
+                        R = max(R, max(math.hypot(q.x - mx, q.y - my) for q in etaps) + 1.0)
                     w = g.window((mx - R, my - R, mx + R, my + R), 0)
                     if w is not None and fields is not None:
                         i0, j0, i1, j1, Xw, Yw = w
@@ -442,10 +460,18 @@ def write_nets(job, g, classes, wd, log=print, fields=None, holes=None, allcu=No
                             job.reach_maps = {}
                         job.reach_maps[(r.id, len(terms))] = (i0, j0, dP, dN)
                         off = int(round(c.pitch / 2 / g.res)) + 1
+                        # the pair's own pads count as its copper in the fields, but P must not end
+                        # on N's pad (nor N on P's): keep the gate a pair's half-width off all of them
+                        own_far = np.ones(Xw.shape, bool)
+                        for q in all_pads:
+                            if q.net in r.nets and q.geom.distance(Point(mx, my)) < R + 2:
+                                dd = shapely.distance(q.geom, shapely.points(Xw.ravel(), Yw.ravel())).reshape(Xw.shape)
+                                own_far &= dd >= need + 2 * g.res    # outside the trunk's avoid disc (avoid.txt)
+                        dT = [_stub_reach(job, g, c, r.owner, q, fields, holes, allcu, (i0, j0, i1, j1), zc_) for q in etaps]
                         for l in c.layers:
                             f = fields[l]
                             eff = np.where(f.o1[sl] == r.owner, f.d2[sl], f.d1[sl]) * 1e-3
-                            ok = (eff >= need - 1e-4) & (hd >= c.pitch / 2 + c.width / 2 + job.hole_copper - 1e-4) & (rr >= job.gate_band[0])
+                            ok = own_far & (eff >= need - 1e-4) & (hd >= c.pitch / 2 + c.width / 2 + job.hole_copper - 1e-4) & (rr >= job.gate_band[0])
                             if getattr(job, "pair_nogo", None) is not None:
                                 ok &= (job.pair_nogo[sl] >> l & 1) == 0
                             # the two tracks end half a pitch either side of the centreline cell: take
@@ -454,7 +480,12 @@ def write_nets(job, g, classes, wd, log=print, fields=None, holes=None, allcu=No
                             a_ = _nd.minimum_filter(dP[l], size=2 * off + 1, mode="nearest")
                             b_ = _nd.minimum_filter(dN[l], size=2 * off + 1, mode="nearest")
                             far = np.maximum(a_, b_)
-                            ok &= np.isfinite(far) & (np.abs(a_ - b_) <= 0.7 * job.pair_skew_max)
+                            if etaps:
+                                # stubs to the taps count too: the gate is judged by the longest stub
+                                for dq in dT:
+                                    far = np.maximum(far, _nd.minimum_filter(dq[l], size=2 * off + 1, mode="nearest"))
+                            # a loose end's stubs are evened out afterwards: no balance asked of the gate
+                            ok &= np.isfinite(far) & (loose_end | (np.abs(a_ - b_) <= 0.7 * job.pair_skew_max))
                             masks[l] = (ok, far)
                             if os.environ.get("MARS_GATE_DEBUG"):
                                 log("    gate %s@%s layer %d: fit %d, reachP %d, reachN %d, both %d, ok %d" % (
@@ -464,7 +495,11 @@ def write_nets(job, g, classes, wd, log=print, fields=None, holes=None, allcu=No
                                 m_ = float(far[ok].min())
                                 best = m_ if best is None else min(best, m_)
                         if best is not None and job.gate_joint:
-                            jm = _joint_gates(job, g, c, r.owner, pp, pn, fields, holes, allcu, (i0, j0, i1, j1), zc_, masks, off, log)
+                            jm = _joint_gates(job, g, c, r.owner, pp, pn, fields, holes, allcu, (i0, j0, i1, j1), zc_, masks, off, log,
+                                              balance=not loose_end)
+                            if etaps:
+                                # the taps' reach still counts towards the longest stub
+                                jm = {l: (jm[l][0] & masks[l][0], np.maximum(jm[l][1], masks[l][1])) for l in jm}
                             if any(m[0].any() for m in jm.values()):
                                 masks = jm
                                 best = min(float(m[1][m[0]].min()) for m in jm.values() if m[0].any())
@@ -487,7 +522,10 @@ def write_nets(job, g, classes, wd, log=print, fields=None, holes=None, allcu=No
                     launch_sides.append(None)
                     pi_, pj_ = g.ij(pp.x, pp.y)
                     mi_, mj_ = g.ij(mx, my)
-                    terms.append((dm | (1 << 30), 0, cells, [], pj_ * g.nx + pi_, mj_ * g.nx + mi_))
+                    # an end grouped by place (terminations, pins apart): the stubs are evened out
+                    # afterwards, so the core does not hold the gate to the split-end skew limit
+                    loose = (1 << 29) if getattr(r, "loose", None) and r.loose[len(terms)] else 0
+                    terms.append((dm | (1 << 30) | loose, 0, cells, [], pj_ * g.nx + pi_, mj_ * g.nx + mi_))
                     continue
                 if job.pair_escape.get(pp.ref) == "split":
                     # split end: the centreline may end anywhere on a ring around the pad pair;
@@ -545,11 +583,17 @@ def write_nets(job, g, classes, wd, log=print, fields=None, holes=None, allcu=No
         else:
             cuts = getattr(job, "cuts", {}).get(r.nets[0], []) if r.gate is None else []
             if r.gate is not None:
-                ly, x, y, u = r.gate
-                x2, y2 = x + u[0] * 2 * g.res, y + u[1] * 2 * g.res
+                ly, x, y, u, kl = r.gate
+                # the stub starts at the end of the trunk's lead (one cell on from its gate point):
+                # the cells around that point, so the first step stays close to the copper
+                x2, y2 = x + u[0] * kl * g.res, y + u[1] * kl * g.res
                 ci, cj = g.ij(x2, y2)
                 cells = [(cj + dj) * g.nx + (ci + di) for dj in (-1, 0, 1) for di in (-1, 0, 1)
                          if 0 <= ci + di < g.nx and 0 <= cj + dj < g.ny]
+                # (and around the gate point itself: beyond it there may be no room at all)
+                gi_, gj_ = g.ij(x, y)
+                cells += [c_ for c_ in ((gj_ + dj) * g.nx + (gi_ + di) for dj in (-1, 0, 1) for di in (-1, 0, 1)
+                                        if 0 <= gi_ + di < g.nx and 0 <= gj_ + dj < g.ny) if c_ not in cells]
                 terms.append((1 << lidx[ly], 0, cells, [], cj * g.nx + ci, cj * g.nx + ci))
             for p in r.pads:
                 pc = [q for q in cuts if q[3] is p and (q[0] in lidx or q[0] is None)]
@@ -611,11 +655,15 @@ def write_nets(job, g, classes, wd, log=print, fields=None, holes=None, allcu=No
                 continue
             c = r.cls
             rad = c.via_size / 2 + min([c.clearance] + [k for _, k in c.zones.values()]) + c.pitch / 2 + c.width / 2 + g.res
-            for pp, pn in r.pads:
+            for k, (pp, pn) in enumerate(r.pads):
                 if job.pair_escape.get(pp.ref) == "stubs":
-                    for q in (pp, pn):
+                    for q in [pp, pn] + list((r.taps or [[]] * len(r.pads))[k]):
                         i_, j_ = g.ij(q.x, q.y)
-                        f.write("%d %d %d %d\n" % (r.id, i_, j_, int(math.ceil(rad / g.res))))
+                        # a large pad (a connector's through-hole pin) keeps the trunk off by its own size
+                        rq = max(math.hypot(x_ - q.x, y_ - q.y) for gg in getattr(q.geom, "geoms", [q.geom])
+                                 for x_, y_ in gg.exterior.coords)
+                        rr_ = rad - c.via_size / 2 + max(c.via_size / 2, rq)
+                        f.write("%d %d %d %d\n" % (r.id, i_, j_, int(math.ceil(rr_ / g.res))))
         # detours: discs a pair goes around because it has to be longer and has no room to meander
         for rid, x_, y_, r_ in getattr(job, "detours", []):
             i_, j_ = g.ij(x_, y_)
@@ -747,7 +795,7 @@ def _stub_reach(job, g, c, owner, pad, fields, holes, allcu, win, zc, graph=Fals
 _GATE_CACHE = {}
 
 
-def _joint_gates(job, g, c, owner, pp, pn, fields, holes, allcu, win, zc, masks, off, log, per_layer=40):
+def _joint_gates(job, g, c, owner, pp, pn, fields, holes, allcu, win, zc, masks, off, log, per_layer=40, balance=True):
     """Gate cells judged with both stubs together. A ball's reach on its own says nothing about
     the other stub: between BGA balls there is room for one track, and the stub routed second
     may have to go the long way round. For a thinned set of candidate cells, one stub is laid
@@ -757,7 +805,7 @@ def _joint_gates(job, g, c, owner, pp, pn, fields, holes, allcu, win, zc, masks,
     from scipy.sparse import diags
     from scipy.sparse.csgraph import dijkstra
     from scipy import ndimage as nd
-    key = (job.board_path, owner, pp.ref, pp.number, pn.number, tuple(win), round(zc, 4), tuple(sorted(masks)),
+    key = (job.board_path, owner, pp.ref, pp.number, pn.number, tuple(win), round(zc, 4), tuple(sorted(masks)), balance,
            tuple(int(m[0].sum()) for _, m in sorted(masks.items())))
     if key in _GATE_CACHE:
         return _GATE_CACHE[key]
@@ -847,7 +895,7 @@ def _joint_gates(job, g, c, owner, pp, pn, fields, holes, allcu, win, zc, masks,
                 if best is None or max(la, lb) < max(best):
                     best = (la, lb)
             tested += 1
-            if best is not None and abs(best[0] - best[1]) <= 0.7 * job.pair_skew_max:
+            if best is not None and (not balance or abs(best[0] - best[1]) <= 0.7 * job.pair_skew_max):
                 out[l][0][j, i] = True
                 out[l][1][j, i] = max(best)
                 kept += 1

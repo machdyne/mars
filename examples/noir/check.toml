@@ -38,7 +38,8 @@ width = 0.1113
 gap = 0.125
 clearance = 0.2
 layers = ["F.Cu", "B.Cu"]
-zones = { "courtyard:U1" = { clearance = 0.125 }, "courtyard:U2" = { clearance = 0.125 } }
+# (width: CK's termination branch, added in step 2, is 0.09 wide inside the courtyards like the other single tracks)
+zones = { "courtyard:U1" = { width = 0.09, clearance = 0.125 }, "courtyard:U2" = { width = 0.09, clearance = 0.125 } }
 
 [class.data]
 nets = ['^/DRAM_DQ\d+$', '^/DRAM_[LU]DM$']

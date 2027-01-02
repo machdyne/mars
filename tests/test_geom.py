@@ -24,3 +24,25 @@ def test_offset_arcs_are_concentric():
     a, b = G.offset_prim(arc, 0.1), G.offset_prim(arc, -0.1)
     assert a[4] == b[4] == arc[4]
     assert abs(abs(a[5] - b[5]) - 0.2) < 1e-9
+
+
+def test_diagonal_nudge_moves_sideways_along_its_neighbours():
+    """A diagonal is moved sideways by a few microns with its ends sliding along the segments
+    next to it: it stays at 45 degrees, its neighbours keep their directions."""
+    from mars.emit import Emitter, _key, _vertices
+    pts = [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (2.5, 0.5), (3.0, 1.0), (3.0, 2.0)]
+    v = _vertices(pts)
+    assert v == [(0.0, 0.0), (2.0, 0.0), (3.0, 1.0), (3.0, 2.0)]
+
+    class E:
+        nudges = {}
+    d = 0.003
+    sh = (d / math.sqrt(2), -d / math.sqrt(2))          # to the lower right, across the diagonal
+    E.nudges[(7, "F.Cu", _key(v[1]), _key(v[2]))] = sh
+    out = Emitter.nudged(E, 7, "F.Cu", v)
+    a, b = out[1], out[2]
+    assert abs(a[1]) < 1e-9 and abs(b[0] - 3.0) < 1e-9            # still on the two neighbours' lines
+    assert abs((b[0] - a[0]) - (b[1] - a[1])) < 1e-9              # still a diagonal
+    dist = ((a[0] - 2.0) * 1 + (a[1] - 0.0) * -1) / math.sqrt(2)  # sideways move
+    assert abs(dist - d) < 1e-9
+    assert Emitter.nudged(E, 8, "F.Cu", v) == v                   # another object: untouched

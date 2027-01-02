@@ -23,6 +23,9 @@ lengths are in millimetres.
 | `tune_mode` | `"plain"` | `"plain"`: route, then add meanders. `"inline"`: length windows are part of the negotiation (see *Lengths inside the negotiation*) |
 | `length_clean` | `0` | with `"inline"`: settle mode. No length work until the board is conflict-free; then one object at a time has its length set and is held while the others make way for up to this many passes. A change is kept only if the board settles again with a better length score. `30` is a good value |
 | `length_margin` | `0.0` | with `"inline"`: the router works to windows narrower by this fraction, so the finished copper still lands inside |
+| `length_fill` | `0.0` | with `"inline"`: members may end the negotiation up to this many tolerances *below* their window; `mars tune` adds the rest as meanders afterwards. Nets that would have to detour by a few millimetres inside a crowded fan-out do it later, in free room, instead. `1.6` was used on a 101-net SO-DIMM interface (tolerance 25 ps; the board tuner adds up to about 60 ps per net) |
+| `length_start` | `"start"` | with `"inline"`: `"settled"` completes the board without length windows first and brings them in afterwards |
+| `repair_iterations` | `min(reroute_iterations, 40)` | passes for the reroutes after a failed split end or a pair defect. They are undone if they leave conflicts on a board that had none. `0`: no repairs |
 | `reroute_iterations` | `25` | negotiation passes of each correction pass after the first run |
 | `spacing_mode` | `"hard"` | `"soft"`: spacing rules between classes and groups are a cost, kept where there is room, not a keep-out |
 | `reserve_vias` | `[]` | regexes of nets that a **later** job will route: a via site is kept free in each of their pads on footprints with `via_in_pad = "centre"`, and pairs keep out of the room a track needs to leave those pads |
@@ -49,8 +52,10 @@ the corner the router placed, so no angled corner is ever left.
 | key | default | meaning |
 |---|---|---|
 | `edge_clearance` | `0.3` | copper to board edge |
-| `hole_to_hole` | `0.25` | drill to drill |
+| `hole_to_hole` | DRU via-to-via `hole_to_hole` rule, else `.kicad_pro` `min_hole_to_hole`, else `0.25` | drill to drill |
 | `hole_clearance` | `.kicad_pro` `min_hole_clearance`, else `0.25` | copper to a hole of another net |
+| `via_track_clearance` | DRU rule `A.Type == 'via' && B.Type == 'track'` (`clearance`), else none | via to track clearance where it is larger than the class clearance |
+| `via_clearance` | none | copper clearance between two vias wherever they are. A `zones` rule does not go below it: a neck-down rule area usually covers the routing layers only, and a via is on every layer. The two vias of one pair keep the pair's own spacing |
 | `via` | from net class | `{ size = 0.45, drill = 0.2 }` for every class |
 
 ## `[footprint.REF]`
@@ -140,8 +145,32 @@ targets.
 way. A pair net that goes on beyond the pair's pads (to a termination) is measured and bumped
 only between those pads.
 
+### Pair ends across footprints
+
+When the P and N pads of a pair do not match footprint by footprint (a 49.9 ohm termination
+on each line, 33 ohm series resistors in two footprints, the two D+ and two D- pins of a USB-C
+receptacle), mars groups them by place: pads within `pair_end_reach` of each other, chained,
+make one end (the reach is closed in until there are exactly two ends). At each end the
+**main** P/N pads are a P and an N pad with no other pad between them (two termination
+resistors side by side, neighbouring pins), oriented like the other end, so that the pair runs
+without crossing P and N; the other pads there are **taps**.
+
+- The pair is routed coupled to the main pads. Once it is placed, each tap is reached from the
+  main pad of its net by a single track (P's taps from P's pad, N's from N's), routed with
+  the pair's width and its gap as clearance, on any layer of the job (so at USB-C one tap can
+  hop the other).
+- Where no P/N pair at an end is free of other pads between them (RJ45 RD+ on pin 3 and RD-
+  on pin 6), or the footprint has `pair_escape = "stubs"`, the pair ends at a gate instead and
+  P and N reach their pins and the taps with stubs. The gate is chosen by the longest stub,
+  taps included, and is kept clear of all the pair's pads; P/N skew is evened out afterwards
+  (bumps), so the gate does not have to balance the stubs.
+
+Ends whose P and N pads match by footprint are routed as before.
+
 | top-level key | default | meaning |
 |---|---|---|
+| `pair_end_reach` | `5.0` | pads of a pair within this distance (mm), chained, make one end, when P and N do not match by footprint |
+| `pair_ends_loose` | `false` | `true`: no balance is asked of any pair end's gate (the two stubs may differ; they are evened out on the trunk afterwards). Without it this holds only for ends grouped by place. 0.3.1 did it for every end, which left the stubs of BGA ends millimetres apart |
 | `pair_skew_max` | `0.5` | P/N skew (mm) a split end may leave, estimated in the core |
 | `pair_skew_limit` | `1.0` | skew above which the de-skew step after `"stubs"` pairs adds bumps to the shorter track |
 
@@ -210,6 +239,7 @@ and `mars stitch`.
 | `rise_time_ps` | `300` | edge rate for crosstalk |
 | `driver_ohm` | `40` | driver impedance. Within one length group, all lines are driven from the same end at the same time, so only the part of the near-end crosstalk that reflects off the driver reaches the receiver. |
 | `xtalk_max` | `0.05` | crosstalk budget per victim (fraction of the swing), summed over aggressors |
+| `same_driver` | none | list of lists of net patterns: nets that are always driven from the same end, although they are not in one length group (address, command and control lines from a memory controller). Near-end crosstalk between them is counted as within a length group: only the part the driver reflects. Do not list nets whose direction changes independently |
 | `stitch_distance` | `1.0` | a layer change between two planes of the same net needs a via of that net within this distance |
 | `cap_distance` | 3 × `stitch_distance` | a layer change between planes of different nets needs a decoupling capacitor between them within this distance |
 | `stitch_clearance` | `0.15` | clearance used by `mars stitch` to other nets' copper (a routed class's own clearance applies if larger) |
@@ -238,9 +268,10 @@ These condition terms are understood. They can be joined with `&&`, and a
 single `||` group of `inDiffPair` terms is also allowed:
 
 - `A.NetClass == 'x'`, `A.NetName == 'x'`
+- `A.Type == 'via' && B.Type == 'track'` (clearance) and `A.Type == 'via' && B.Type == 'via'` (hole_to_hole), alone: board-wide via rules
 - `A.intersectsCourtyard('REF')` and `insideCourtyard`, `intersectsFrontCourtyard`, `intersectsBackCourtyard`
 - `A.inDiffPair('pattern')`
-- `A.Type == 'Track'` (and `Via`, `Arc`, `Pad`)
+- `A.Type` and `B.Type` only in the two board-wide via rules above; elsewhere the rule is listed as not used
 
 `B.` terms are read like `A.` terms. Constraints read: `clearance`,
 `track_width`, `diff_pair_gap`, `diff_pair_width`, `via_diameter`,

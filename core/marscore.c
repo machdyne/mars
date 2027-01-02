@@ -12,6 +12,7 @@
 // SPDX-License-Identifier: 0BSD
 
 #include <math.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,7 +30,8 @@ static uint16_t *D1, *D2, *EDGE;         // [FL][NY][NX], [NY][NX]
 static int32_t *O1;
 static uint8_t *NOGO, *ZONE;
 static uint8_t *PAIRNOGO;      // pairnogo.bin (optional): bit l = no pair centreline on layer l (escape room of pads routed later)
-static double EDGE_CLR, HOLE_CLR, HOLE_CU;
+static double VIA_VCLR;        // via to via copper clearance wherever the vias are (0: class and zone clearances)
+static double EDGE_CLR, HOLE_CLR, HOLE_CU, VIA_TCLR;   // VIA_TCLR: via to track clearance (0: class clearances)
 
 typedef struct {
     int pair, lmask;
@@ -48,13 +50,14 @@ static int NCL;
 
 typedef struct { int l, x, y; } Pt;
 typedef struct {
-    int dmask, vmask, centre, mid, ncell, nvp, split;   // split: pair end whose two tracks find their own way to the pads (side-agnostic)
+    int dmask, vmask, centre, mid, ncell, nvp, split, loose;   // split: pair end whose two tracks find their own way to the pads (side-agnostic); loose: its stubs are evened out later (no skew limit here)
     int *cell, vp[2];
 } Term;
 typedef struct {
     int id, cls, nterm; char name[128];
     int nav; int av[24][4];        // disks (x, y, r in cells, layer mask or 0 for all) this object's tracks stay out of
     int own;                      // owner id of this object's static copper (alias.txt: several objects of one net)
+    int st;                       // how many times this object's path is stamped into the occupancy maps
     Term *t;
     Pt *path; int plen;           // pieces separated by l == -9
     int ok, imp0, imp1;           // implicit end vias (pairs at via-in-pad balls)
@@ -117,6 +120,8 @@ static void load(const char *dir) {
     if (fscanf(f, "%d %lf", &SOFTSP, &SPW) != 2) { SOFTSP = 0; }
     for (int c = 0; c < NCL; c++) if (fscanf(f, "%lf", &C[c].poff) != 1) C[c].poff = 0;
     if (fscanf(f, "%lf", &SKEWMAX) != 1) SKEWMAX = 1e9;
+    if (fscanf(f, "%lf", &VIA_TCLR) != 1) VIA_TCLR = 0;
+    if (fscanf(f, "%lf", &VIA_VCLR) != 1) VIA_VCLR = 0;
     fclose(f);
     snprintf(fn, sizeof fn, "%s/delay.txt", dir); f = fopen(fn, "r");
     for (int c = 0; c < NCL; c++) for (int l = 0; l < NL; l++) {
@@ -135,7 +140,7 @@ static void load(const char *dir) {
         for (int t = 0; t < n->nterm; t++) {
             Term *T = &n->t[t];
             if (fscanf(f, "%d %d %d %d %d %d", &T->dmask, &T->vmask, &T->centre, &T->mid, &T->ncell, &T->nvp) != 6) die("bad terminal");
-            T->split = T->dmask >> 30 & 1; T->dmask &= ~(1 << 30);
+            T->split = T->dmask >> 30 & 1; T->loose = T->dmask >> 29 & 1; T->dmask &= ~(3 << 29);
             T->cell = xcalloc(T->ncell, sizeof(int));
             for (int q = 0; q < T->ncell; q++) if (fscanf(f, "%d", &T->cell[q]) != 1) die("bad cell");
             for (int q = 0; q < T->nvp; q++) if (fscanf(f, "%d", &T->vp[q]) != 1) die("bad via pos");
@@ -170,8 +175,23 @@ static void mark_zone_edges(void) {
 static inline int zone_stamp(size_t c) { int z = zone_at(c); return (z && ZEDGE && ZEDGE[c] == 1) ? 0 : z; }
 static inline int zone_stamp_via(size_t c) { int z = zone_at(c); return (z && ZEDGE && ZEDGE[c]) ? 0 : z; }
 
+// track_static's answer does not change while one object is being routed, and the search asks
+// for the same cell many times: remembered per cell, tagged with a number that changes whenever
+// the object, its avoid discs or the fixed copper it may see changes
+static uint32_t *TSM = NULL, TSGEN = 1;
+static const Net *TSNET = NULL; static int TSNAV = -1;
+static inline int track_static0(const Net *n, int l, int x, int y);
 static inline int track_static(const Net *n, int l, int x, int y) {
     if (x < 1 || y < 1 || x >= NX - 1 || y >= NY - 1) return 0;
+    if (!TSM) return track_static0(n, l, x, y);
+    if (n != TSNET || n->nav != TSNAV) { TSNET = n; TSNAV = n->nav; TSGEN++; }
+    uint32_t *m = &TSM[(size_t)l * NX * NY + CI(x, y)];
+    if ((*m >> 1) == TSGEN) return *m & 1;
+    int r = track_static0(n, l, x, y);
+    *m = TSGEN << 1 | (uint32_t)r;
+    return r;
+}
+static inline int track_static0(const Net *n, int l, int x, int y) {
     const Class *k = &C[n->cls];
     if (!(k->lmask >> l & 1)) return 0;
     size_t c = CI(x, y);
@@ -195,7 +215,9 @@ static inline int via_static_r(const Net *n, int x, int y, double vr, double vdr
     size_t c = CI(x, y);
     if (NOGO[c] & 0x80) return 0;
     int z = zone_at(c);
-    if (eff(NL, c, n->own) < vr + k->clr[z] - 1e-4) return 0;
+    // ring to copper by the clearance, and drill to copper by the copper-to-hole rule (a neck-down
+    // zone's smaller clearance must not bring a drill closer to a static track than hole_clearance)
+    if (eff(NL, c, n->own) < fmax(vr + fmax(k->clr[z], VIA_TCLR), vdr + HOLE_CU) - 1e-4) return 0;
     if (eff(NL + 1, c, n->own) < vdr + HOLE_CLR - 1e-4) return 0;
     if (EDGE[c] * 1e-3 < vr + EDGE_CLR - 1e-4) return 0;
     return 1;
@@ -213,6 +235,26 @@ static Disk mkdisk(double r) {
 }
 // [a][c][z]: object of class a seen by class c in zone z
 static Disk DTT[MAXC][MAXC][MAXZ], DTV[MAXC][MAXC][MAXZ], DVT[MAXC][MAXC][MAXZ], DVV[MAXC][MAXC][MAXZ];
+// The same for a cell on a diagonal step. Between two cells of a diagonal the track passes half a
+// cell diagonal from either: a neighbour whose cells are all r away can be sqrt(r^2 - res^2/2)
+// from the copper (two parallel diagonals 7 cells apart came out at 0.0975 for 0.100). Only cells
+// straight across the diagonal are affected, so the disc grows only there: [0] for a step along
+// (1,1), [1] along (1,-1).
+static Disk DTTd[2][MAXC][MAXC][MAXZ], DTVd[2][MAXC][MAXC][MAXZ];
+#define DIAGR(r) sqrt((r) * (r) + RES * RES / 2)
+static Disk mkdiskd(double r, int dir) {
+    double r2 = DIAGR(r);
+    Disk d; int R = (int)ceil(r2 / RES + 1e-9); d.n = 0; d.r = r;
+    d.dx = xcalloc((2 * R + 1) * (2 * R + 1), 2); d.dy = xcalloc((2 * R + 1) * (2 * R + 1), 2);
+    for (int j = -R; j <= R; j++) for (int i = -R; i <= R; i++) {
+        double h = hypot(i, j) * RES;
+        int across = abs(dir == 0 ? i + j : i - j) <= 1;
+        if (h < r - 1e-6 || (across && h < r2 - 1e-6)) { d.dx[d.n] = i; d.dy[d.n] = j; d.n++; }
+    }
+    return d;
+}
+static int DIAGSAFE = 0;        // MARS_DIAGSAFE=1: forbid it in the core. Off: it costs a channel where tracks are packed at the rule; the emitter moves such diagonals apart by the missing microns instead
+static double VIA_EPS = 0.001;  // added to the track-to-via distance (MARS_VIAEPS, mm): rounding a corner next to a via at exactly the rule brings the copper a few microns closer
 static Disk DVT1[MAXC][MAXC][MAXZ], DVV1[MAXC][MAXC][MAXZ], DSP[MAXC][MAXC][MAXZ];
 static int16_t *NEAR[MAXC];            // soft spacing: how many other objects run within the spacing band
 static int16_t *OT[MAXC], *OV[MAXC];
@@ -227,11 +269,14 @@ static void mkdisks(void) {
         if (z == 0 && !SOFTSP) cl = fmax(cl, XSP[a][c]);
         DSP[a][c][z] = mkdisk(z == 0 && SOFTSP && XSP[a][c] > cl ? C[a].hw[z] + C[c].hw[z] + XSP[a][c] : 0.0);
         DTT[a][c][z] = mkdisk(C[a].hw[z] + C[c].hw[z] + cl);
-        DTV[a][c][z] = mkdisk(fmax(C[a].hw[z] + C[c].vr + cl, C[a].hw[z] + C[c].vdr + HOLE_CU));
-        DVT[a][c][z] = mkdisk(fmax(C[a].vr + C[c].hw[z] + cl, C[a].vdr + C[c].hw[z] + HOLE_CU));
-        DVV[a][c][z] = mkdisk(fmax(C[a].vr + C[c].vr + cl, C[a].vdr + C[c].vdr + HOLE_CLR));
-        DVT1[a][c][z] = mkdisk(fmax(C[a].vr1 + C[c].hw[z] + cl, C[a].vdr1 + C[c].hw[z] + HOLE_CU));
-        DVV1[a][c][z] = mkdisk(fmax(C[a].vr1 + C[c].vr + cl, C[a].vdr1 + C[c].vdr + HOLE_CLR));
+        for (int q = 0; q < 2; q++) DTTd[q][a][c][z] = mkdiskd(C[a].hw[z] + C[c].hw[z] + cl, q);
+        double vcl = fmax(cl, VIA_TCLR) + VIA_EPS;   // track against via (a micron in hand: rounding a corner next to a via at exactly the rule brings the copper closer)
+        DTV[a][c][z] = mkdisk(fmax(C[a].hw[z] + C[c].vr + vcl, C[a].hw[z] + C[c].vdr + HOLE_CU));
+        for (int q = 0; q < 2; q++) DTVd[q][a][c][z] = mkdiskd(fmax(C[a].hw[z] + C[c].vr + vcl, C[a].hw[z] + C[c].vdr + HOLE_CU), q);
+        DVT[a][c][z] = mkdisk(fmax(C[a].vr + C[c].hw[z] + vcl, C[a].vdr + C[c].hw[z] + HOLE_CU));
+        DVV[a][c][z] = mkdisk(fmax(C[a].vr + C[c].vr + fmax(cl, VIA_VCLR), C[a].vdr + C[c].vdr + HOLE_CLR));
+        DVT1[a][c][z] = mkdisk(fmax(C[a].vr1 + C[c].hw[z] + vcl, C[a].vdr1 + C[c].hw[z] + HOLE_CU));
+        DVV1[a][c][z] = mkdisk(fmax(C[a].vr1 + C[c].vr + fmax(cl, VIA_VCLR), C[a].vdr1 + C[c].vdr + HOLE_CLR));
     }
 }
 static void dstamp(int16_t *a, const Disk *d, int x, int y, int s) {
@@ -296,14 +341,19 @@ static void stamp_via(int a, int x, int y, int s, int single) {
 }
 static void stamp(Net *n, int s) {
     int a = n->cls;
+    n->st += s;
     for (int k = 0; k < n->plen; k++) {
         Pt p = n->path[k]; if (p.l < 0) continue;
         int z = zone_stamp(CI(p.x, p.y));
+        // on a diagonal step (to the cell before or after, same layer)?
+        int dg = 0;      // 1: along (1,1), 2: along (1,-1)
+        if (DIAGSAFE) for (int q = k - 1; q <= k + 1; q += 2) if (q >= 0 && q < n->plen && n->path[q].l == p.l &&
+            n->path[q].x != p.x && n->path[q].y != p.y) { dg = ((n->path[q].x - p.x) * (n->path[q].y - p.y) > 0) ? 1 : 2; break; }
         for (int c = 0; c < NCL; c++) {
             if (!USED[c]) continue;
-            dstamp(OT[c] + (size_t)p.l * NC2, &DTT[a][c][z], p.x, p.y, s);
+            dstamp(OT[c] + (size_t)p.l * NC2, dg ? &DTTd[dg - 1][a][c][z] : &DTT[a][c][z], p.x, p.y, s);
             if (SOFTSP && DSP[a][c][z].n) dstamp(NEAR[c] + (size_t)p.l * NC2, &DSP[a][c][z], p.x, p.y, s);
-            dstamp(OV[c], &DTV[a][c][z], p.x, p.y, s);
+            dstamp(OV[c], dg ? &DTVd[dg - 1][a][c][z] : &DTV[a][c][z], p.x, p.y, s);
         }
         if (isvia(n->path, k, n->plen)) stamp_via(a, p.x, p.y, s, 0);
     }
@@ -331,7 +381,7 @@ static void stamp(Net *n, int s) {
 // ---------------------------------------------------------------- costs
 // (the cap keeps the costs inside single-precision floats on long runs)
 static double PRES_GROW = 1.35, PRES_MAX = 1e6;   // present-cost schedule (MARS_PRES_GROW, MARS_PRES_MAX)
-static double PRES = 0.5, HINC = 0.4, VIA_MM = 1.5, VIA_BASE, HW_ = 1.15;
+static double PRES = 0.5, HINC = 0.4, VIA_MM = 1.5, VIA_BASE, HW_ = 1.0;   // the estimate of the way left never exceeds it: with more weight cells are searched again and again
 // bundle corridors (corridor.bin, bundles.txt): per layer-cell the bundle whose corridor it is
 // (1..254), 255 = free for everyone (breakout areas), 0 = no corridor. An object of bundle b pays
 // KOUT outside its corridor and KOTHER inside another bundle's; objects without a bundle pay KNB
@@ -462,12 +512,59 @@ static int split_arrive_ok(size_t i, int tterm, int s0) {
     double fp = hypot(Px - bpx, Py - bpy), fn = hypot(Nx - bnx, Ny - bny);
     // the fans (taken straight) must not cross each other or the partner's incoming track
     int crossed = fans_cross(Px, Py, bpx, bpy, Nx, Ny, bnx, bny, ux, uy);
-    if (!crossed) return fabs(dbody + fp - fn) <= SKEWMAX;
+    if (!crossed) return T->loose || fabs(dbody + fp - fn) <= SKEWMAX;
     if (!hasvia || fans_cross(Nx, Ny, bpx, bpy, Px, Py, bnx, bny, ux, uy)) return 0;
     // the last via swaps P and N (a swap via costs no skew); corners after it count the other way
     double db2 = se * 2.0 * o * (turn - turn_after) - se * 2.0 * o * turn_after;
     double fp2 = hypot(Nx - bpx, Ny - bpy), fn2 = hypot(Px - bnx, Py - bny);   // P now on the other side
-    return fabs(db2 + fp2 - fn2) <= SKEWMAX;
+    return T->loose || fabs(db2 + fp2 - fn2) <= SKEWMAX;
+}
+// both ends split (gates with stubs): P may run on either side, but on the same side at both
+// ends. At least one of the two sides must let the stubs (taken straight, as fans) reach their
+// pads at both ends without crossing; the emitter then takes that side. (Without this the trunk
+// could end where one stub had to cross the other: no route for it on one layer.)
+// does the fan a->b cross the track that runs through the cells c[0..n-1] (shifted by (ox, oy) mm)?
+static int fan_hits_track(double ax, double ay, double bx, double by, const int *cx, const int *cy, int n, double ox, double oy) {
+    for (int k = 0; k + 1 < n; k++)
+        if (seg_cross(ax, ay, bx, by, cx[k] * RES + ox, cy[k] * RES + oy, cx[k + 1] * RES + ox, cy[k + 1] * RES + oy)) return 1;
+    return 0;
+}
+static int BOTHSPLIT = 0;
+#define BSK 32        // cells of track behind a gate that count (1.5 mm at 0.05)
+static int both_split_ok(size_t i, int tterm) {
+    // the last and the first BSK cells of the way (without via steps), each from the gate inwards
+    static int ex[BSK], ey[BSK], sx_[BSK], sy_[BSK]; int en = 0, sn = 0;
+    static int *all_x = NULL, *all_y = NULL; static int cap = 0; int an = 0;
+    for (size_t ci = i;; ci = (size_t)PAR[ci]) {
+        int l, x, y; unidx(ci, &l, &x, &y);
+        if (!an || all_x[an - 1] != x || all_y[an - 1] != y) {
+            if (an == cap) { cap = cap ? cap * 2 : 4096; all_x = realloc(all_x, sizeof(int) * cap); all_y = realloc(all_y, sizeof(int) * cap); if (!all_x || !all_y) die("oom"); }
+            all_x[an] = x; all_y[an] = y; an++;
+        }
+        if (PAR[ci] < 0) break;
+    }
+    if (an < 2) return 1;
+    for (int k = 0; k < an && en < BSK; k++) { ex[en] = all_x[k]; ey[en] = all_y[k]; en++; }
+    for (int k = an - 1; k >= 0 && sn < BSK; k--) { sx_[sn] = all_x[k]; sy_[sn] = all_y[k]; sn++; }
+    double o = C[CURP->cls].poff;
+    double edx = ex[0] - ex[1], edy = ey[0] - ey[1], el = hypot(edx, edy), eux = edx / el, euy = edy / el;       // travel direction at the end
+    double sdx = sx_[1] - sx_[0], sdy = sy_[1] - sy_[0], sl = hypot(sdx, sdy), sux = sdx / sl, suy = sdy / sl;   // and at the start
+    Term *T0 = &CURP->t[0], *T1 = &CURP->t[tterm];
+    double X1 = ex[0] * RES, Y1 = ey[0] * RES, X0 = sx_[0] * RES, Y0 = sy_[0] * RES;
+    double p1x = (T1->centre % NX) * RES, p1y = (T1->centre / NX) * RES, n1x = (2 * (T1->mid % NX) - T1->centre % NX) * RES, n1y = (2 * (T1->mid / NX) - T1->centre / NX) * RES;
+    double p0x = (T0->centre % NX) * RES, p0y = (T0->centre / NX) * RES, n0x = (2 * (T0->mid % NX) - T0->centre % NX) * RES, n0y = (2 * (T0->mid / NX) - T0->centre / NX) * RES;
+    for (int h = -1; h <= 1; h += 2) {
+        // P sits at +h * left(u) * o, left(u) = (uy, -ux), the emitter's convention
+        double ax = euy * o * h, ay = -eux * o * h, bx = suy * o * h, by = -sux * o * h;
+        if (seg_cross(X1 + ax, Y1 + ay, p1x, p1y, X1 - ax, Y1 - ay, n1x, n1y)) continue;
+        if (fan_hits_track(X1 + ax, Y1 + ay, p1x, p1y, ex, ey, en, -ax, -ay)) continue;     // P's stub over N's track
+        if (fan_hits_track(X1 - ax, Y1 - ay, n1x, n1y, ex, ey, en, ax, ay)) continue;
+        if (seg_cross(X0 + bx, Y0 + by, p0x, p0y, X0 - bx, Y0 - by, n0x, n0y)) continue;
+        if (fan_hits_track(X0 + bx, Y0 + by, p0x, p0y, sx_, sy_, sn, -bx, -by)) continue;
+        if (fan_hits_track(X0 - bx, Y0 - by, n0x, n0y, sx_, sy_, sn, bx, by)) continue;
+        return 1;
+    }
+    return 0;
 }
 static int pair_arrive_ok(size_t i, int tterm) {
     int l, x, y; unidx(i, &l, &x, &y);
@@ -480,7 +577,10 @@ static int pair_arrive_ok(size_t i, int tterm) {
         if (sl == fl && !dir_ok(0, fx, fy, sx - fx, sy - fy, 1)) return 0;
     }
     int s0 = side_at(0, fx, fy, 1), s1 = side_at(tterm, x, y, 0);
-    if (CURP->t[0].split && CURP->t[tterm].split) return 1;   // both ends free: the emitter picks the side that suits the stubs
+    // both ends free: the emitter picks the side that suits the stubs. (MARS_BOTHSPLIT=1: only arrivals
+    // whose stubs, taken straight, do not cross at either end. Too strict where stubs can change
+    // layer at a via in a pad, and the search keeps no direction, so it often finds no way at all.)
+    if (CURP->t[0].split && CURP->t[tterm].split) return BOTHSPLIT ? both_split_ok(i, tterm) : 1;
     if (CURP->t[0].split && second != a) {
         // a free start: P runs on the side its pad is on, seen along the first step
         int sl, sx, sy; unidx(second, &sl, &sx, &sy);
@@ -539,6 +639,8 @@ static int turn_ok(size_t i, int d) {
     return 1;
 }
 
+static double POPS = 0;       // cells taken off the search heap (for the time report of each pass)
+static double now_s(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; }
 static long astar(Net *n, Pt *src, int ns, int tterm, int bx0, int by0, int bx1, int by1) {
     GEN++; hn = 0;
     for (int k = 0; k < ns; k++) {
@@ -552,6 +654,7 @@ static long astar(Net *n, Pt *src, int ns, int tterm, int bx0, int by0, int bx1,
     while (hn) {
         if (hn > 40000000) { hn = 0; return -1; }
         HE e = hpop(); size_t i = e.i; int l, x, y; unidx(i, &l, &x, &y);
+        POPS++;
         float gi = G[i];
         if (e.f > gi + heur(x, y) + 1e-3f) continue;
         if (ispair && CLOSED[i] == GEN) continue;
@@ -567,6 +670,9 @@ static long astar(Net *n, Pt *src, int ns, int tterm, int bx0, int by0, int bx1,
                 }
             }
             if (!fresh && (!ispair || !PSIDE_ON || pair_arrive_ok(i, tterm))) return (long)i;
+            // a pair's arrival is judged by the way it came (direction, side). Turned away, the
+            // cell is open again for an arrival from another neighbour (it is never expanded)
+            if (ispair) VIS[i] = 0;
             continue;
         }
         CLOSED[i] = GEN;
@@ -641,6 +747,10 @@ static void raster(Pt a, Pt b, Pt *out, int *no) {
     int dx = (b.x > a.x) - (b.x < a.x), dy = (b.y > a.y) - (b.y < a.y), x = a.x, y = a.y;
     while (x != b.x || y != b.y) { if (x != b.x) x += dx; if (y != b.y) y += dy; out[(*no)++] = (Pt){a.l, x, y}; }
 }
+// Junctions of a multi-terminal object: every piece after the first starts on a cell of the
+// pieces before it. Smoothing must not cut those cells out of the earlier pieces, or the later
+// piece is left starting next to copper that has moved away (a track short of its via).
+static Pt *JN; static int JNn;
 static void smooth_piece(Net *n, Pt **pp, int *pl) {
     Pt *p = *pp; int L = *pl; if (L < 3) return;
     Pt *out = xcalloc((size_t)L * 4 + 16, sizeof(Pt)); int no = 0, i = 0; out[no++] = p[0];
@@ -649,6 +759,8 @@ static void smooth_piece(Net *n, Pt **pp, int *pl) {
     uint8_t *prot = xcalloc(L + 1, 1);
     if (C[n->cls].pair) for (int k = 0; k + 1 < L; k++) if (p[k].l != p[k + 1].l)
         for (int q = k - VIASTRAIGHT; q <= k + 1 + VIASTRAIGHT; q++) if (q >= 0 && q < L) prot[q] = 1;
+    for (int k = 0; k < L; k++) for (int q = 0; q < JNn; q++)
+        if (p[k].x == JN[q].x && p[k].y == JN[q].y) { prot[k] = 1; break; }   // any layer: a via site too
     while (i < L - 1) {
         if (p[i + 1].l != p[i].l || i < keep || i >= L - 1 - keep || prot[i]) { out[no++] = p[i + 1]; i++; continue; }
         int re = i; while (re + 1 < L - keep && p[re + 1].l == p[i].l && !prot[re + 1]) re++;
@@ -697,6 +809,7 @@ static int vp_ok(Net *n, Term *T) {
 }
 
 static int route_obj1(Net *n, int wide) {
+    TSGEN++;                                   // its avoid discs may have changed in place
     int bx0 = NX, by0 = NY, bx1 = 0, by1 = 0;
     for (int t = 0; t < n->nterm; t++) for (int q = 0; q < n->t[t].ncell; q++) {
         int x = n->t[t].cell[q] % NX, y = n->t[t].cell[q] / NX;
@@ -747,6 +860,9 @@ static int route_obj1(Net *n, int wide) {
         free(seg);
     }
     free(tree); free(done);
+    // the start cell of every piece but the first is a junction on the pieces before it
+    JNn = 0; JN = xcalloc(n->nterm + 1, sizeof(Pt));
+    for (int k = 1; k < fl; k++) if (full[k - 1].l == -9 && full[k].l >= 0) JN[JNn++] = full[k];
     // smooth each piece
     Pt *res = xcalloc((size_t)fl * 4 + 64, sizeof(Pt)); int rl = 0, st = 0;
     for (int k = 0; k <= fl; k++) if (k == fl || full[k].l == -9) {
@@ -756,7 +872,7 @@ static int route_obj1(Net *n, int wide) {
         res = realloc(res, sizeof(Pt) * (rl + L + (size_t)fl * 4 + 64));
         memcpy(res + rl, pc, sizeof(Pt) * L); rl += L; free(pc); st = k + 1;
     }
-    free(full);
+    free(full); free(JN); JN = NULL; JNn = 0;
     free(n->path); n->path = res; n->plen = rl;
     // implicit end vias (pair ends reached on a via-in-pad layer)
     n->imp0 = n->imp1 = 0;
@@ -792,7 +908,25 @@ static int self_bad_via(Net *n) {
     free(cum);
     return res;
 }
+static int route_obj1s(Net *n, int wide);
+static int sib_out(Net *n, int *idx);
+static void sib_in(int *idx, int m);
 static int route_obj(Net *n, int wide) {
+    int *idx = xcalloc(NN + 1, sizeof(int));
+    int m = sib_out(n, idx);
+    int ok = route_obj1s(n, wide);
+    if (!ok && C[n->cls].pair && (BUDGET > 0 || BUDGET_LO > 0)) {
+        // a pair's search with a length window can run into the search limit on a large board:
+        // better a pair of the wrong length (meanders and the length passes follow) than none
+        static int told = 0;
+        if (!told++) fprintf(stderr, "    %s: no route found inside its length window, routed without the window (reported once)\n", n->name);
+        BUDGET = 0; BUDGET_LO = 0;
+        ok = route_obj1s(n, wide);
+    }
+    sib_in(idx, m); free(idx);
+    return ok;
+}
+static int route_obj1s(Net *n, int wide) {
     VBGEN++;
     for (int tries = 0; tries < 24; tries++) {
         int ok = route_obj1(n, wide);
@@ -819,8 +953,22 @@ static int conflicts(Net *n, int bump) {
     }
     return c;
 }
+// Objects of one net (a `complete` class splits a net into several objects that share an owner)
+// are not rivals: take the stamped ones out of the occupancy maps while one of them is routed or
+// its conflicts are counted, and put them back afterwards. Returns how many were taken out.
+static int sib_out(Net *n, int *idx) {
+    int m = 0;
+    for (int k = 0; k < NN; k++)
+        if (&N[k] != n && N[k].own == n->own && N[k].st > 0 && N[k].plen) { stamp(&N[k], -1); idx[m++] = k; }
+    return m;
+}
+static void sib_in(int *idx, int m) { for (int i = 0; i < m; i++) stamp(&N[idx[i]], +1); }
 static int conflicts_self_excluded(Net *n, int bump) {
-    stamp(n, -1); int c = conflicts(n, bump); stamp(n, +1); return c;
+    int *idx = xcalloc(NN + 1, sizeof(int));
+    stamp(n, -1); int m = sib_out(n, idx);
+    int c = conflicts(n, bump);
+    sib_in(idx, m); stamp(n, +1); free(idx);
+    return c;
 }
 
 static double path_len(Net *n) {
@@ -837,6 +985,18 @@ static int nvias(Net *n) { int v = 0; for (int k = 0; k < n->plen; k++) v += isv
 // ---------------------------------------------------------------- output / input of paths
 static int REC = 0, RECN = 0;   // -rec: keep every iteration's paths in <dir>/rec/ (for animations)
 static void write_paths_fn(const char *fn);
+// the state as it is now, for whoever stops a long run or wants to look at it: DIR/checkpoint.txt
+// has the format of paths.txt and is replaced atomically
+static const char *CKDIR = NULL;
+static void checkpoint(int conflicts, int outside) {
+    if (!CKDIR) return;
+    char fn[1024], tmp[1040];
+    snprintf(fn, sizeof fn, "%s/checkpoint.txt", CKDIR); snprintf(tmp, sizeof tmp, "%s.tmp", fn);
+    write_paths_fn(tmp); rename(tmp, fn);
+    snprintf(fn, sizeof fn, "%s/progress.txt", CKDIR);
+    FILE *pf = fopen(fn, "a");
+    if (pf) { fprintf(pf, "checkpoint: %d conflict cells, %d outside length windows\n", conflicts, outside); fclose(pf); }
+}
 static void write_paths(const char *dir) {
     char fn[1024]; snprintf(fn, sizeof fn, "%s/paths.txt", dir); write_paths_fn(fn);
 }
@@ -1003,6 +1163,9 @@ static int detour(int i, int unit, double lo_ok, double hi_ok, double tm, int mo
     n->path = old; n->plen = oldl; n->imp0 = i0; n->imp1 = i1; n->nav = a;
     return 0;
 }
+static int BRK_WAIT = 40;
+static int UNTANGLE = 16;       // orders tried per radius when a knot is undone (MARS_UNTANGLE; 0: off)       // passes a neighbourhood rip-up gets to pay off before it is undone
+static double LFILL = 0;        // members may end this many tolerances below their window: meanders after routing fill that in
 static int LS_ONLY = -1;        // length_step acts on this object only (-1: all)
 static int LS_NOLONG = 0;       // length_step leaves members that are too long alone
 static double LS_EXCESS, LS_ADDED;   // sum of distances outside the windows (in tolerances); length added
@@ -1023,7 +1186,7 @@ static int length_step(int soft, int verbose, int count_only) {
             tgt = est(G_->ref, G_->unit) + G_->offset;
             if (mx > tgt + 0.8 * G_->tol) { tgt = mx - 0.5 * G_->tol; refneed = 1; }   // lengthen the reference
         } else tgt = mx;
-        double lo = tgt - G_->tol, hi = tgt + G_->tol;
+        double lo = tgt - G_->tol * (1 + LFILL), hi = tgt + G_->tol;
         for (int k = -1; k < G_->n; k++) {
             int i = k < 0 ? (refneed ? G_->ref : -1) : G_->mem[k];
             if (i < 0 || (k >= 0 && i == G_->ref) || !N[i].ok) continue;
@@ -1069,13 +1232,16 @@ static int length_step(int soft, int verbose, int count_only) {
 
 // per-object search settings: a pair's U-turn legs keep its clearance, its vias get a straight
 // run in and out (long enough for a swap via)
+static int PAIRBUD = 1;          // length windows in the search for pairs as well (MARS_PAIRBUD=0: single nets only). A pair that finds no route with its window is routed without it (route_obj)
 static void obj_setup(Net *n) {
     TURNBACK = C[n->cls].pair ? (int)ceil((2.0 * C[n->cls].hw[0] + C[n->cls].clr[0]) / RES) + 1 : 0;
     TURNBACK_VIA = C[n->cls].pair ? (int)ceil((C[n->cls].vr + C[n->cls].hw[0] + C[n->cls].clr[0]) / RES) + 1 : 0;
     VIASTRAIGHT = C[n->cls].pair ? (int)ceil((C[n->cls].vr + 0.35) / RES) + 1 : 0;
     int i = (int)(n - N);
     BUDGET = 0; BUDGET_LO = 0;
-    if (BUD && OVERW > 0 && BUD[i] > 0 && n->nterm == 2 && !C[n->cls].pair) {
+    // pairs too: a strobe that is routed first and direct ends up far shorter than the data nets it
+    // is the reference for, and a pair has little room for meanders afterwards
+    if (BUD && OVERW > 0 && BUD[i] > 0 && n->nterm == 2 && (!C[n->cls].pair || PAIRBUD)) {
         BUD_UNIT = BUDU[i]; BUDGET = BUD[i] - CORR[2 * i + BUD_UNIT]; VIA_PS_ = VIA_PS;
         BUDGET_LO = BUDLO[i] - CORR[2 * i + BUD_UNIT];
         LAGR_NOW = LAGR ? LAGR[i] : 1.0;
@@ -1088,6 +1254,76 @@ static int STALL_N = 4;          // passes with the same few objects in conflict
 // A few objects stay in conflict pass after pass: each has no free way while the others around
 // them, which are not in conflict, never move. Take up everything near the conflict, route the
 // stuck objects first on the cleared ground, then the neighbours around them.
+// A knot: a few objects that cross each other pass after pass, each way blocked by settled
+// neighbours. Take up the stuck objects and everything within rad_mm of their conflicts, and route
+// them one after the other as hard obstacles to each other (no crossing allowed at any price), in
+// a random order; try other orders until one leaves no conflict. The board is changed only if an
+// order works. Returns the number of objects rerouted, 0 if no order was found.
+static int untangle(const uint8_t *stuck, double rad_mm, int resume, int tries) {
+    int R = (int)ceil(rad_mm / RES), nc = 0, cap = 256;
+    int *cx = xcalloc(cap, sizeof(int)), *cy = xcalloc(cap, sizeof(int));
+    for (int k = 0; k < NN; k++) {
+        Net *n = &N[k]; if (!stuck[k]) continue;
+        stamp(n, -1);
+        for (int q = 0; q < n->plen; q++) {
+            Pt p = n->path[q]; if (p.l < 0) continue;
+            if (OT[n->cls][LI(p.l, p.x, p.y)] > 0 || (isvia(n->path, q, n->plen) && OV[n->cls][CI(p.x, p.y)] > 0)) {
+                if (nc == cap) { cap *= 2; cx = realloc(cx, cap * sizeof(int)); cy = realloc(cy, cap * sizeof(int)); }
+                cx[nc] = p.x; cy[nc++] = p.y;
+            }
+        }
+        stamp(n, +1);
+    }
+    int *set = xcalloc(NN, sizeof(int)), ns = 0;
+    for (int k = 0; k < NN; k++) {
+        Net *m = &N[k]; int in = stuck[k] && m->plen;
+        if (!in && m->ok && m->plen && !C[m->cls].pair && !(resume && LOCKED[k]) && !(HOLD && HOLD[k]))
+            for (int q = 0; q < m->plen && !in; q++) {
+                Pt p = m->path[q];
+                for (int c = 0; c < nc; c++) { int dx = p.x - cx[c], dy = p.y - cy[c]; if (dx * dx + dy * dy <= R * R) { in = 1; break; } }
+            }
+        if (in) set[ns++] = k;
+    }
+    free(cx); free(cy);
+    Pt **sp = xcalloc(ns, sizeof(Pt *)); int *sl = xcalloc(ns, sizeof(int)), *si = xcalloc(ns * 3, sizeof(int));
+    for (int q = 0; q < ns; q++) {
+        Net *n = &N[set[q]]; sl[q] = n->plen; sp[q] = xcalloc(n->plen + 1, sizeof(Pt)); memcpy(sp[q], n->path, sizeof(Pt) * n->plen);
+        si[3 * q] = n->ok; si[3 * q + 1] = n->imp0; si[3 * q + 2] = n->imp1;
+    }
+    double pres0 = PRES; int found = 0;
+    for (int t = 0; t < tries && !found; t++) {
+        for (int q = 0; q < ns; q++) if (N[set[q]].plen) stamp(&N[set[q]], -1);
+        for (int q = ns - 1; q > 0; q--) {           // another order (the saved copies move with it)
+            int j = rand() % (q + 1), a = set[q]; set[q] = set[j]; set[j] = a;
+            Pt *b = sp[q]; sp[q] = sp[j]; sp[j] = b; a = sl[q]; sl[q] = sl[j]; sl[j] = a;
+            for (int c = 0; c < 3; c++) { a = si[3 * q + c]; si[3 * q + c] = si[3 * j + c]; si[3 * j + c] = a; }
+        }
+        PRES = 1e12;
+        int bad = 0;
+        for (int q = 0; q < ns; q++) {
+            Net *n = &N[set[q]];
+            free(n->path); n->path = NULL; n->plen = 0;
+            obj_setup(n);
+            int ok = !bad && route_obj(n, 0);
+            if (ok && conflicts(n, 0) > 0) ok = 0;          // it could only be had by crossing
+            if (!ok) { bad = 1; free(n->path); n->path = NULL; n->plen = 0; continue; }
+            n->ok = 1; stamp(n, +1);
+        }
+        PRES = pres0;
+        if (!bad) { found = 1; break; }
+        // put the board back as it was
+        for (int q = 0; q < ns; q++) { Net *n = &N[set[q]]; if (n->plen && n->st > 0) stamp(n, -1); }
+        for (int q = 0; q < ns; q++) {
+            Net *n = &N[set[q]]; free(n->path);
+            n->plen = sl[q]; n->path = xcalloc(sl[q] + 1, sizeof(Pt)); memcpy(n->path, sp[q], sizeof(Pt) * sl[q]);
+            n->ok = si[3 * q]; n->imp0 = si[3 * q + 1]; n->imp1 = si[3 * q + 2];
+            if (n->plen) stamp(n, +1);
+        }
+    }
+    for (int q = 0; q < ns; q++) free(sp[q]);
+    free(sp); free(sl); free(si); free(set);
+    return found ? ns : 0;
+}
 static int break_stall(const uint8_t *stuck, double rad_mm, int resume, int whole) {
     int R = (int)ceil(rad_mm / RES), nc = 0, cap = 256, moved = 0;
     int *cx = xcalloc(cap, sizeof(int)), *cy = xcalloc(cap, sizeof(int));
@@ -1113,8 +1349,14 @@ static int break_stall(const uint8_t *stuck, double rad_mm, int resume, int whol
         }
     }
     for (int k = 0; k < NN; k++) if ((near[k] || stuck[k]) && N[k].plen) stamp(&N[k], -1);
+    // in a different order every time: the order decides who gets which way, and a knot that one
+    // order cannot undo another often can
+    int *ord = xcalloc(NN, sizeof(int));
+    for (int k = 0; k < NN; k++) ord[k] = k;
+    for (int k = NN - 1; k > 0; k--) { int j = rand() % (k + 1), t = ord[k]; ord[k] = ord[j]; ord[j] = t; }
     for (int pass = 0; pass < 2; pass++)
-        for (int k = 0; k < NN; k++) {
+        for (int kk = 0; kk < NN; kk++) {
+            int k = ord[kk];
             if (!(pass ? near[k] : stuck[k])) continue;
             if (HOLD && HOLD[k] == 1) { if (N[k].plen) stamp(&N[k], +1); continue; }
             Net *n = &N[k]; Pt *old = n->path; int oldl = n->plen;
@@ -1126,7 +1368,7 @@ static int break_stall(const uint8_t *stuck, double rad_mm, int resume, int whol
             if (n->plen) stamp(n, +1);
             moved++;
         }
-    free(near); free(cx); free(cy);
+    free(near); free(cx); free(cy); free(ord);
     return moved;
 }
 
@@ -1182,7 +1424,7 @@ static void set_criticality(const char *dir) {
         if (G_->fixed > -1e8) tgt = G_->fixed + G_->offset;
         else if (G_->ref >= 0 && lm[2 * G_->ref + G_->unit] > 0) tgt = fmax(lm[2 * G_->ref + G_->unit] + G_->offset, mx - G_->tol);
         else tgt = mx;
-        double lo = tgt - G_->tol, hi = tgt + G_->tol;
+        double lo = tgt - G_->tol * (1 + LFILL), hi = tgt + G_->tol;
         for (int k = 0; k < G_->n; k++) {
             int i = G_->mem[k]; double L = lm[2 * i + G_->unit];
             if (L <= 0 || i == G_->ref) continue;
@@ -1300,6 +1542,13 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
     if (getenv("MARS_PRES_GROW")) PRES_GROW = atof(getenv("MARS_PRES_GROW"));
     if (getenv("MARS_PRES_MAX")) PRES_MAX = atof(getenv("MARS_PRES_MAX"));
     if (getenv("MARS_HINC")) HINC = atof(getenv("MARS_HINC"));
+    if (getenv("MARS_HW")) HW_ = atof(getenv("MARS_HW"));
+    if (getenv("MARS_UNTANGLE")) UNTANGLE = atoi(getenv("MARS_UNTANGLE"));
+    if (getenv("MARS_DIAGSAFE")) DIAGSAFE = atoi(getenv("MARS_DIAGSAFE"));
+    if (getenv("MARS_VIAEPS")) VIA_EPS = atof(getenv("MARS_VIAEPS"));
+    if (getenv("MARS_BOTHSPLIT")) BOTHSPLIT = atoi(getenv("MARS_BOTHSPLIT"));
+    if (getenv("MARS_PAIRBUD")) PAIRBUD = atoi(getenv("MARS_PAIRBUD"));
+    if (!getenv("MARS_NOMEMO")) TSM = xcalloc((size_t)NL * NX * NY, sizeof(uint32_t));
     Net **ord = xcalloc(NN, sizeof(Net *));
     for (int i = 0; i < NN; i++) {
         Net *n = &N[i]; ord[i] = n;
@@ -1309,10 +1558,15 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
     qsort(ord, NN, sizeof(Net *), cmp_crit);
     TURNBACK = 0;
     int best = 1 << 30, stall = 0, kick_it = 0;
+    double kick_base = KICK_PRES;
     // settle mode (-lclean M): lengths change one object at a time, from a conflict-free state,
     // and a change is kept only if the state settles again within M passes with a better score
     long clean_best = -1; int trial = -1, trial_left = 0, fails = 0, rr = 0, trial_nav0 = 0, polished = 0, trial_tot = 0, trial_since = 0;
     Pt **cleanp = xcalloc(NN, sizeof(Pt *)); int *cleanl = xcalloc(NN, sizeof(int)), *cleani = xcalloc(NN * 3, sizeof(int));
+    // the state before the neighbourhood of a stuck conflict was taken up: put back if that made
+    // things worse and they did not recover (on a large board a rip-up can undo a hundred passes)
+    Pt **brkp = xcalloc(NN, sizeof(Pt *)); int *brkl = xcalloc(NN, sizeof(int)), *brki = xcalloc(NN * 3, sizeof(int));
+    int brk_it = -1, brk_tot = 0, brk_min = 0, brk_failed = 0;
     if (!HOLD) HOLD = xcalloc(NN, 1);
     int *shorttry = xcalloc(NN, sizeof(int)); uint8_t *lfreeze = xcalloc(NN, 1); unsigned long last_sig = 0; double stall_rad = 1.0;
     if (getenv("MARS_STALL")) STALL_N = atoi(getenv("MARS_STALL"));
@@ -1320,10 +1574,13 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
     if (getenv("MARS_CRIT_EXP")) CRIT_EXP = atof(getenv("MARS_CRIT_EXP"));
     if (getenv("MARS_DISCS")) DISCS = atoi(getenv("MARS_DISCS"));
     if (getenv("MARS_OVERW")) OVERW = atof(getenv("MARS_OVERW"));
-    if (!resume) set_criticality(dir);
+    double t_pass = now_s();
+    if (!resume) { set_criticality(dir); fprintf(stderr, "first look at every object alone: %.0f s, %.0f M cells searched\n", now_s() - t_pass, POPS * 1e-6); }
+    t_pass = now_s(); POPS = 0;
     if (getenv("MARS_KICK_PRES")) KICK_PRES = atof(getenv("MARS_KICK_PRES"));
-    uint8_t *dead = xcalloc(NN, 1);          // objects with no legal route at all: skipped after the first try
+    int *dead = xcalloc(NN, sizeof(int));          // objects with no legal route at all: skipped after the first try
     Pt **bestp = xcalloc(NN, sizeof(Pt *)); int *bestl = xcalloc(NN, sizeof(int)), *besti = xcalloc(NN * 3, sizeof(int));
+    CKDIR = dir;
     if (resume && NG && LCLEAN) {
         // a correction pass starts from a finished board. If that board is free of conflicts it is
         // the state to fall back to: a pass that never settles again must not make things worse
@@ -1334,16 +1591,19 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
     for (int it = 0; it < iters; it++) {
         // the present cost grows with the passes since the last length step: after lengths
         // change on a settled state the objects have to be able to trade places again
-        PRES = fmin(PRES_MAX, (kick_it > 0 ? KICK_PRES : resume ? 2.0 : 0.5) * pow(PRES_GROW, it - kick_it));
+        PRES = fmin(PRES_MAX, (kick_it > 0 ? kick_base : resume ? 2.0 : 0.5) * pow(PRES_GROW, it - kick_it));
         int rerouted = 0, failed = 0;
         for (int k = 0; k < NN; k++) {
             Net *n = ord[k];
             // an object below its length window is routed again (a few times), so that the
             // floor in the search can send it a longer way while the others still move
             int ni = (int)(n - N);
-            int isshort = it > 0 && trial < 0 && n->ok == 1 && BUD && BUDLO[ni] > 0 && shorttry[ni] < 12 && !lfreeze[ni] && n->nterm == 2 &&
-                          !C[n->cls].pair && n->plen && est(ni, BUDU[ni]) < BUDLO[ni];
+            int isshort = it > 0 && trial < 0 && !(LCLEAN && clean_best >= 0) && n->ok == 1 && BUD && BUDLO[ni] > 0 && shorttry[ni] < 12 && !lfreeze[ni] && n->nterm == 2 &&
+                          !C[n->cls].pair && n->plen && est(ni, BUDU[ni]) < BUDLO[ni];   // (not pairs: tried, and a pair sent round again and again ended with worse stubs)
             if ((it > 0 || resume) && n->ok == 1 && !isshort && conflicts_self_excluded(n, 0) == 0) continue;
+            // an object without a legal route is tried again every few passes: what blocked it
+            // (another pair's via, say) may have moved
+            if (dead[n - N] && (it - dead[n - N] + 1) % 5 == 0) dead[n - N] = 0;
             if (dead[n - N] || (resume && LOCKED[n - N] && n->ok)) continue;
             if (HOLD[n - N] == 1) continue;
             if (HOLD[n - N] == 2) HOLD[n - N] = 1;
@@ -1356,7 +1616,7 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
 
             n->ok = ok; rerouted++;
             if (REC > 1) record_paths(dir);   // every object, for animations
-            if (ok) stamp(n, +1); else { failed++; dead[n - N] = 1; free(n->path); n->path = NULL; n->plen = 0;
+            if (ok) stamp(n, +1); else { failed++; dead[n - N] = it + 1; free(n->path); n->path = NULL; n->plen = 0;
                 fprintf(stderr, "  no legal route for %s", n->name);
                 fprintf(stderr, " (legal start cells per end:");
                 for (int t = 0; t < n->nterm; t++) {
@@ -1367,8 +1627,13 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
                 fprintf(stderr, "\n"); }
         }
         int tot = 0, bad = 0;
-        for (int k = 0; k < NN; k++) { Net *n = &N[k]; if (!n->ok) continue; int c = conflicts_self_excluded(n, 1); tot += c; bad += c > 0; }
-        fprintf(stderr, "iter %2d: rerouted %3d, failed %d, objects in conflict %3d (%d cells)\n", it, rerouted, failed, bad, tot);
+        int unrouted = 0;
+        for (int k = 0; k < NN; k++) { Net *n = &N[k]; if (!n->ok) { unrouted++; continue; } int c = conflicts_self_excluded(n, 1); tot += c; bad += c > 0; }
+        // an object without a route is worse than any conflict: a state that lost one must never
+        // count as settled, or as the best
+        tot += 2000 * unrouted; bad += unrouted; failed = unrouted;
+        fprintf(stderr, "iter %2d: rerouted %3d, failed %d, objects in conflict %3d (%d cells)   [%.0f s, %.0f M cells searched]\n", it, rerouted, failed, bad, tot, now_s() - t_pass, POPS * 1e-6);
+        t_pass = now_s(); POPS = 0;
         record_paths(dir);
         {   // progress for whoever watches a long run (stderr is only read at the end)
             char fn[1024]; snprintf(fn, sizeof fn, "%s/progress.txt", dir);
@@ -1380,9 +1645,18 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
             for (int k = 0; k < NN; k++) if (N[k].ok && conflicts_self_excluded(&N[k], 0)) fprintf(stderr, " %s", N[k].name);
             fprintf(stderr, "\n");
         }
+        if (brk_it >= 0) {
+            if (tot < brk_min) brk_min = tot;
+            if (brk_min < brk_tot) brk_it = -1;                      // the rip-up paid off
+            else if (it - brk_it >= BRK_WAIT) {
+                snap_restore(brkp, brkl, brki); brk_it = -1; brk_failed = 1; stall = 0; last_sig = 0;
+                fprintf(stderr, "         the rip-up did not help within %d passes (%d cells before, %d at best since): board from before it put back\n", BRK_WAIT, brk_tot, brk_min);
+                continue;
+            }
+        }
         {   // the same few objects in conflict, pass after pass: rip up their neighbourhood
             unsigned long sig = 0; for (int k = 0; k < NN; k++) if (N[k].ok && conflicts_self_excluded(&N[k], 0)) sig = sig * 1000003UL + (unsigned long)k + 1;
-            stall = (bad > 0 && bad <= 6 && sig == last_sig) ? stall + 1 : 0; last_sig = sig;
+            stall = (bad > 0 && bad <= 6 && sig && sig == last_sig) ? stall + 1 : 0; last_sig = sig;   // (sig 0: nothing crosses, only objects without a route)
             if (STALL_N && stall >= STALL_N && it < iters - 1 && trial < 0) {
                 uint8_t *st = xcalloc(NN, 1);
                 int gave = 0;
@@ -1392,11 +1666,19 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
                     // to be had here by insisting. It stops weighing its length (the length
                     // trials on the settled state can still get it).
                     // (only after taking up the neighbourhood has been tried once in this stall)
-                    if (stall_rad > 1.0 && st[k] && LAGR && LAGR[k] > 1.0) { LAGR[k] = 1.0; lfreeze[k] = 1; gave++; }
+                    if ((stall_rad > 1.0 || brk_failed) && st[k] && LAGR && LAGR[k] > 1.0) { LAGR[k] = 1.0; lfreeze[k] = 1; gave++; }
                 }
-                if (gave) fprintf(stderr, "         stalled: %d objects stop insisting on their length\n", gave);
+                int un = 0;
+                if (!gave && UNTANGLE) for (double ur = 0.6; ur <= 2.5 && !un; ur *= 1.6) un = untangle(st, ur, resume, UNTANGLE);
+                if (un) { fprintf(stderr, "         stalled: knot undone, %d objects routed again in another order\n", un); brk_failed = 0; }
+                else if (gave) fprintf(stderr, "         stalled: %d objects stop insisting on their length\n", gave);
+                else if (brk_failed) { brk_failed = 0; }   // a rip-up was just undone here: wait for the next stall (then wider, in another order)
                 else {
+                    snap_save(brkp, brkl, brki); brk_it = it; brk_tot = tot; brk_min = 1 << 30;
                     int mv = break_stall(st, stall_rad, resume, 0);
+                    // the objects taken up negotiate their places afresh: with the congestion cost
+                    // at its cap, whoever is routed first keeps its way and the order never changes
+                    kick_it = it + 1; kick_base = 1.0;
                     fprintf(stderr, "         stalled: took up %d objects within %.1f mm of the conflict and routed them again\n", mv, stall_rad);
                     stall_rad = fmin(4.0, stall_rad * 1.5);
                 }
@@ -1404,7 +1686,7 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
                 stall = 0;
                 if (trial >= 0) trial_left += 8;
                 tot = 0; bad = 0;
-                for (int k = 0; k < NN; k++) { Net *n = &N[k]; if (!n->ok) continue; int c = conflicts_self_excluded(n, 0); tot += c; bad += c > 0; }
+                for (int k = 0; k < NN; k++) { Net *n = &N[k]; if (!n->ok) { tot += 2000; bad++; continue; } int c = conflicts_self_excluded(n, 0); tot += c; bad += c > 0; }   // (an object without a route still counts)
             }
         }
         int lbad = NG ? length_step(0, 0, 1) : 0;      // lengths of this (rerouted) state
@@ -1423,9 +1705,11 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
                 if (N[k].plen) { bestp[k] = xcalloc(N[k].plen, sizeof(Pt)); memcpy(bestp[k], N[k].path, sizeof(Pt) * N[k].plen); }
                 besti[3 * k] = N[k].ok ? 1 : 0; besti[3 * k + 1] = N[k].imp0; besti[3 * k + 2] = N[k].imp1;
             }
+            if (!(NG && LCLEAN && clean_best >= 0)) checkpoint(tot, lbad);   // settle mode: only accepted states, below
         }
         if (tot == 0 && lbad == 0) {     // done; in settle mode this state is the one to keep
             if (NG && LCLEAN) { clean_best = 0; snap_save(cleanp, cleanl, cleani); }
+            checkpoint(0, 0);
             break;
         }
         if (tot == 0) stall_rad = 1.0;      // each stall starts small again
@@ -1435,7 +1719,7 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
                 long sc = (long)lbad * 1000000L + (long)(LS_EXCESS * 1000.0);
                 if (clean_best < 0 || sc < clean_best) {
                     if (trial >= 0) fprintf(stderr, "         length: %s kept (%d outside)\n", N[trial].name, lbad);
-                    clean_best = sc; snap_save(cleanp, cleanl, cleani); fails = 0; accepted = 1;
+                    clean_best = sc; snap_save(cleanp, cleanl, cleani); checkpoint(0, length_step(0, 0, 1)); fails = 0; accepted = 1;
                 } else if (trial >= 0) { snap_restore(cleanp, cleanl, cleani); fails++; }
                 pick = 1;
             } else if (trial >= 0 && (tot < trial_tot ? (trial_tot = tot, trial_since = 0) : ++trial_since, --trial_left <= 0 || trial_since >= 6)) {
@@ -1453,7 +1737,7 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
                     if (pc) {
                         long sc = length_score();
                         fprintf(stderr, "         polish: %d objects shortened (%d outside)\n", pc, (int)(sc / 1000000L));
-                        if (sc <= clean_best) { clean_best = sc; snap_save(cleanp, cleanl, cleani); }
+                        if (sc <= clean_best) { clean_best = sc; snap_save(cleanp, cleanl, cleani); checkpoint(0, length_step(0, 0, 1)); }
                         else snap_restore(cleanp, cleanl, cleani);
                     }
                 }
@@ -1462,7 +1746,7 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
                 int lb = length_step(0, 0, 1);
                 {   int t2 = 0; for (int k = 0; k < NN; k++) if (N[k].ok) t2 += conflicts_self_excluded(&N[k], 0);
                     long sc = (long)lb * 1000000L + (long)(LS_EXCESS * 1000.0);
-                    if (t2 == 0 && sc < clean_best) { clean_best = sc; snap_save(cleanp, cleanl, cleani); snap_save(bestp, bestl, besti); best = lb; fails = 0; }
+                    if (t2 == 0 && sc < clean_best) { clean_best = sc; snap_save(cleanp, cleanl, cleani); checkpoint(0, length_step(0, 0, 1)); snap_save(bestp, bestl, besti); best = lb; fails = 0; }
                     else if (t2 || sc > clean_best) { snap_restore(cleanp, cleanl, cleani); lb = length_step(0, 0, 1); }
                 }
                 if (lb == 0) break;
@@ -1482,7 +1766,7 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
                     } else {
                     LS_ONLY = cand; length_step(SOFTCELLS, 0, 0); LS_ONLY = -1;
                     }
-                    if (LS_ADDED > 0) { trial = cand; trial_left = LCLEAN; kick_it = it + 1; stall_rad = 1.0; trial_tot = 1 << 30; trial_since = 0; }
+                    if (LS_ADDED > 0) { trial = cand; trial_left = LCLEAN; kick_it = it + 1; kick_base = KICK_PRES; stall_rad = 1.0; trial_tot = 1 << 30; trial_since = 0; }
                     else { fails++; N[cand].nav = trial_nav0; }
                     length_step(0, 0, 1);
                 }
@@ -1519,7 +1803,8 @@ static void route_phase(const char *dir, int iters, unsigned seed, int resume) {
         N[k].ok = besti[3 * k]; N[k].imp0 = besti[3 * k + 1]; N[k].imp1 = besti[3 * k + 2];
         if (N[k].plen) stamp(&N[k], +1);
     }
-    fprintf(stderr, "best state: %d conflict cells, %d outside length windows\n", best / 1000, best % 1000);
+    int lost = 0; for (int k = 0; k < NN; k++) if (!N[k].ok) lost++;
+    fprintf(stderr, "best state: %d conflict cells, %d outside length windows, %d without a route\n", best / 1000 - 2000 * lost, best % 1000, lost);
     free(dead); free(bestl); free(besti); free(bestp);
     write_paths(dir); write_report(dir, "route");
 }
@@ -1644,6 +1929,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "-rec")) { REC = 1; continue; }
         if (!strcmp(argv[a], "-recall")) { REC = 2; continue; }
         if (!strcmp(argv[a], "-lclean") && a + 1 < argc) { LCLEAN = atoi(argv[++a]); continue; }
+        if (!strcmp(argv[a], "-fill") && a + 1 < argc) { LFILL = atof(argv[++a]); continue; }
         if (!strcmp(argv[a], "-nomeander")) { NOMEANDER = 1; continue; }
         if (a + 1 >= argc) { fprintf(stderr, "option %s needs a value\n", argv[a]); return 2; }
         if (!strcmp(argv[a], "-i")) iters = atoi(argv[++a]);

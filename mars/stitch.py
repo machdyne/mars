@@ -111,7 +111,8 @@ def stitch(job, board_path, out_path, caps=True, log=print, via=(0.45, 0.2), fil
     cov, bad = si.return_paths(victims)
     if cov is None:
         raise RuntimeError("zones are not filled in %s; fill them in KiCad (or with pcbnew) and save first" % board_path)
-    clr = float(job.raw.get("si", {}).get("stitch_clearance", 0.15))
+    # a stitching via keeps what the job's own vias keep from tracks and from each other
+    clr = max(float(job.raw.get("si", {}).get("stitch_clearance", 0.15)), job.via_track_clearance, job.via_clearance)
     pl = Placer(job, b, clr)
     vs, vd = via
     same = [x for x in bad if x[5][0] == "via"]

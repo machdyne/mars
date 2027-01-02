@@ -55,7 +55,7 @@ them, and KiCad's `work/out/drc.rpt`, before trusting the result.
 ## Results
 
 See [Hand routing and mars](../../README.md#hand-routing-and-mars) in the main
-README for the numbers this example produced when 0.3.0 was released.
+README for the numbers this example produced when 0.4.0 was released.
 
 noir is licensed under CERN-OHL-P by its authors. The files in this directory
 are part of mars (0BSD).

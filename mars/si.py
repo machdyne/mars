@@ -7,6 +7,7 @@ Configured by the job's ``[si]`` section (see docs/job-format.md):
     rise_time_ps = 300                         # 20-80 % edge rate used for crosstalk
     driver_ohm = 40                            # driver output impedance (NEXT reflection)
     xtalk_max = 0.05                           # budget per victim, fraction of the swing
+    same_driver = [['^/A[0-9]+$', '^/CS_N$']]     # sets of nets always driven from the same end (see below)
     stitch_distance = 1.0                      # mm: return via / decoupling distance at layer changes
     pin_delays = { U1 = "u1_pkg_delays.csv" }
 
@@ -21,6 +22,8 @@ Crosstalk at the victim's receiver, per aggressor and summed (an upper bound):
   - between members of the same length group (driven from the same end at the
     same time, e.g. a DDR byte) NEXT travels back to the victim's driver and
     only the reflected part (|Γ| of the driver) reaches the receiver;
+  - the same holds for nets named together in ``same_driver`` (an address and
+    control bus: always driven by the controller);
   - between other nets (independent timing or opposite direction) the whole
     NEXT counts.
 
@@ -139,7 +142,11 @@ class SI:
                     r = rec[a.net]
                     r[0] += L
                     r[1] += kf * L / self.tr
-                    same = group_of.get(t.net) is not None and group_of.get(t.net) == group_of.get(a.net)
+                    ga, gb = group_of.get(t.net), group_of.get(a.net)
+                    if isinstance(ga, (set, frozenset)) or isinstance(gb, (set, frozenset)):
+                        same = bool(ga and gb and set(ga) & set(gb))
+                    else:
+                        same = ga is not None and ga == gb
                     nxt = kb * min(1.0, L / lsat)
                     r[2] = max(r[2], nxt * (gam if same else 1.0))   # NEXT saturates: take the worst run
         res = {}

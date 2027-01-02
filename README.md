@@ -176,22 +176,31 @@ and any DRU rules it could not use.
 
 noir's DDR3 was routed by hand by its designer. `examples/noir` routes it again
 with mars and runs the same checks on both boards, on the same stackup. These
-are the numbers from the run made for the 0.3.0 release (seed 5 of 6 in step 2).
+are the numbers from the run made for the 0.4.0 release (seed 2 in both steps).
+The 0.3.0 release run is kept for comparison.
 
-| | hand routing | mars 0.3.0 |
-|---|---|---|
-| KiCad DRC, electrical items | 0 | 0 |
-| data byte 0 to LDQS (limit ±25 ps) | 17.2 ps | 21.2 ps |
-| data byte 1 to UDQS (limit ±25 ps) | 7.8 ps | 15.0 ps |
-| address and control to CK (limit ±130 ps) | 70.3 ps | 100.3 ps |
-| pair P/N skew | 0.12 mm | 0.28 mm |
-| pair length not coupled, CK / LDQS / UDQS | 5.5 / 10.8 / 4.9 mm | 5.3 / 6.1 / 5.7 mm |
-| worst crosstalk estimate (budget 5 %) | 3.3 % | 1.6 % |
-| track length over plane voids | 312 mm | 364 mm |
-| layer changes without a return via | 65 | 67 |
-| vias on the DDR3 nets | 72 | 93 |
-| corners that are not arcs | 554 | 0 |
-| run time | not applicable | about 1.5 hours on two cores |
+| | hand routing | mars 0.4.0 | mars 0.3.0 |
+|---|---|---|---|
+| KiCad DRC, electrical items | 0 | 0 | 0 |
+| data byte 0 to LDQS (limit ±25 ps) | 17.2 ps | 17.8 ps | 21.2 ps |
+| data byte 1 to UDQS (limit ±25 ps) | 7.8 ps | 16.3 ps | 15.0 ps |
+| address and control to CK (limit ±130 ps) | 70.3 ps | 99.2 ps | 100.3 ps |
+| pair P/N skew | 0.12 mm | 0.28 mm | 0.28 mm |
+| pair length not coupled, CK / LDQS / UDQS | 5.5 / 10.8 / 4.9 mm | 5.7 / 6.7 / 5.6 mm | 5.3 / 6.1 / 5.7 mm |
+| worst crosstalk estimate (budget 5 %) | 3.3 % | 2.8 % | 1.6 % |
+| track length over plane voids | 312 mm | 351 mm | 364 mm |
+| layer changes without a return via | 65 | 71 | 67 |
+| vias on the DDR3 nets | 72 | 92 | 93 |
+| corners that are not arcs | 554 | 0 | 0 |
+| run time | not applicable | about 1.5 hours on two cores | about 1.5 hours on two cores |
+
+0.4.0 is not a better router for this board than 0.3.0: the numbers move with
+the seed, and they are within that spread. What changed is that the pair step
+no longer depends on luck (its first rounds used to be full of clearance
+findings of a few microns at the gates), and that step 2 met every rule on
+the second seed tried here. In the last three full runs made while preparing the
+release, step 2 met every rule on one of the first three seeds each time;
+other seeds left one or two nets a few ps outside, or did not settle.
 
 **Where the hand routing is still better**
 
@@ -203,14 +212,13 @@ are the numbers from the run made for the 0.3.0 release (seed 5 of 6 in step 2).
   fewer holes in the planes and the person looked at the planes while routing.
 - **P/N skew.** The hand-routed pairs are matched more closely. mars leaves
   0.28 mm on UDQS, where it found no room for a bump.
-- **It works the first time.** In the release run one seed of six met every
-  rule in step 2. The others left one or two data nets 0.4 to 10 ps outside
-  their window, or did not settle. The strobe targets in the job file were
-  found by trial as well.
+- **It works the first time.** Step 2 still needs a few seeds: some leave one
+  or two data nets a few ps outside their window, or do not settle. The
+  strobe targets in the job file were found by trial as well.
 
 **Where mars is better**
 
-- **Crosstalk.** About half the worst-case estimate, from spacing the nets out
+- **Crosstalk.** A lower worst-case estimate, from spacing the nets out
   wherever there is room.
 - **Corners.** Every corner is an arc.
 - **LDQS coupling.** The pair is coupled over more of its length.
@@ -221,15 +229,21 @@ will work at 800 Mb/s. On every number that measures margin, the hand routing
 is ahead except crosstalk. If the board were ours to order today, we would
 order the hand-routed one.
 
-## Limitations (v0.3)
+## Limitations (v0.4)
 
-- **One real board so far.** noir is the only real design mars has routed from
-  start to finish. KiCad's DRC remains the referee.
-- **The SO-DIMM routing cannot be reproduced yet.** mars grew out of routing a
-  DDR3 SO-DIMM board. That finished routing was made with board-specific steps
-  that are not in this repository, and mars 0.3 does not reproduce it from a
-  job file. The board is not public yet. Treat routing to an SO-DIMM socket as
-  untested.
+- **Two real boards so far.** noir is the only public design mars has routed
+  from start to finish. KiCad's DRC remains the referee.
+- **SO-DIMM: routed, not finished.** mars grew out of routing a DDR3 SO-DIMM
+  board (an FPGA with a 1.0 mm BGA, 101 single-ended nets and 10 pairs,
+  six layers). 0.4 routes that interface from job files: the pairs in one
+  job, the single-ended nets around them in a second, then `mars tune`. Every
+  net is inside its window (data to strobe within 21 ps of a ±25 ps window)
+  and KiCad's DRC finds no clearance error on those nets. Against the
+  routing that was finished with board-specific steps, it has fewer vias (265
+  against 287) and tighter lengths, but one net 0.1 points over the 5 %
+  crosstalk budget and about twice as many layer changes without a return
+  path next to them. The board is not public yet, so this cannot be checked
+  from this repository.
 - **Results depend on the seed.** On a tight board not every seed meets every
   length window. Use `--seeds`, and expect a real memory interface to take an
   hour or more.
@@ -244,10 +258,15 @@ order the hand-routed one.
   grid, 3 layers) peaks at about 110 MB in the core. Use `area = [...]` to route
   only part of a board.
 - **Pair ends:**
-  - At a connector, a pair's P and N pads must be neighbours. The pair leaves
-    them coupled, from their open side.
-  - A pair whose P and N pads are separated by other pads of a connector cannot
-    be routed yet.
+  - At a connector whose P and N pads are neighbours, the pair leaves them
+    coupled, from their open side.
+  - Where the pair has more pads at one end (terminations, USB-C's duplicate
+    D+/D-), it ends coupled on two neighbouring ones and reaches the others with
+    single tracks (taps). Where P and N are separated by other pads (RJ45 RD+/RD-
+    on pins 3 and 6) and no neighbouring pair is near, it ends at a gate with
+    stubs. See "Pair ends across footprints" in docs/job-format.md.
+  - A pair with more than two ends (a bus with several receivers) cannot be
+    routed as a pair.
   - At BGA footprints with vias in the balls, pair ends are split, or the pair
     is a trunk with stubs (`pair_escape`). The stubs are single tracks, a few
     millimetres each, and are not coupled.
@@ -265,7 +284,7 @@ order the hand-routed one.
   - `A.NetClass == 'x'`, `A.NetName == 'x'`
   - `A.intersectsCourtyard('REF')` and its variants
   - `A.inDiffPair('pattern')`
-  - `A.Type == 'Track'`
+  - `A.Type == 'via' && B.Type == 'track'` (clearance) and via-to-via `hole_to_hole`, as board-wide rules
 
   Other rules are listed by `mars info` and left to KiCad's DRC.
 - **KiCad 7's diff-pair coupling check is not reliable here.** On the demo it

@@ -167,6 +167,10 @@ def check(job, board_path, skew_max=1.0):
                 need = c1
                 if n2 in cls_of:
                     need = max(need, rule(cls_of[n2], g2)[1])
+                if job.via_track_clearance and {k, k2} == {"via", "track"}:
+                    need = max(need, job.via_track_clearance)
+                if job.via_clearance and k == "via" and k2 == "via":
+                    need = max(need, job.via_clearance)
                 if pair_of.get(n) == n2:
                     need = min(cls.gap - 0.005, need)
                 elif n2 in cls_of and job.spacing_mode != "soft" and \
@@ -200,10 +204,31 @@ def check(job, board_path, skew_max=1.0):
                     if d < job.edge_clearance - 1e-3 or not b.outline.contains(g.centroid):
                         rep.add("clearance", "%s on %s: %.3f mm from the board edge" % (n, ly, d))
 
+    # ---- hole to hole: a drilled via against every other hole, of any net (the drill
+    # cannot tell nets apart; two vias of one net piled on each other are a fault too)
+    h2h = job.hole_clearance
+    seen_pairs = set()
+    for i, v in enumerate(b.vias):
+        if v.net not in cls_of:
+            continue
+        g = Point(v.x, v.y).buffer(v.drill / 2, 32)
+        for j in htree.query(g.buffer(h2h)):
+            if j == i or (min(i, j), max(i, j)) in seen_pairs:
+                continue
+            hg, hn = holes[j]
+            d = g.distance(hg)
+            if d < h2h - 1e-3:
+                seen_pairs.add((min(i, j), max(i, j)))
+                rep.add("clearance", "%s via at (%.2f, %.2f): %.3f mm hole to hole (%s), rule %.3f"
+                        % (v.net, v.x, v.y, d, hn or "no net", h2h))
+
     # ---- corners: straight segments meeting at an angle (no via/pad there)
     vpts = collections.defaultdict(set)
     for v in b.vias:
         vpts[v.net].add((round(v.x, 3), round(v.y, 3)))
+    pads_of_net = collections.defaultdict(list)
+    for p in b.pads:
+        pads_of_net[p.net].append(p)
     ends = collections.defaultdict(list)
     for t in b.tracks:
         if t.net in cls_of:
@@ -215,6 +240,9 @@ def check(job, board_path, skew_max=1.0):
         if len(lst) != 2 or len(segs) != 2:
             continue
         if (round(x, 3), round(y, 3)) in vpts[n]:
+            continue
+        # two tracks meeting on a pad of their net are two branches leaving the pad, not a corner
+        if any(p.net == n and ly in p.layers and p.geom.buffer(1e-4).contains(Point(x, y)) for p in pads_of_net[n]):
             continue
         (t1, e1, o1), (t2, e2, o2) = segs
         u = (e1[0] - o1[0], e1[1] - o1[1])
@@ -466,7 +494,14 @@ def si_checks(job, b, si, rep, cls_of, pair_of):
     for gr in job.groups:
         for m in gr.members:
             for n in byid[m].nets:
-                group_of[n] = gr.name
+                group_of.setdefault(n, set()).add(gr.name)
+    # [si] same_driver: sets of nets that are always driven from the same end (an address and
+    # control bus from its controller), whatever length groups they are in
+    for k, pats in enumerate(si.cfg.get("same_driver", [])):
+        pats = [pats] if isinstance(pats, str) else pats
+        for n in victims:
+            if any(re.search(p_, n) for p_ in pats):
+                group_of.setdefault(n, set()).add("same_driver %d" % k)
     xt = si.crosstalk(victims, group_of, partner=pair_of)
     worst = max(xt.items(), key=lambda kv: kv[1]["total"]) if xt else None
     for v, r in sorted(xt.items(), key=lambda kv: -kv[1]["total"]):

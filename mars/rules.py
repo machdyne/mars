@@ -71,7 +71,8 @@ def netclass_of(net, patterns, assignments=None):
 
 
 class DruRule:
-    def __init__(self, name, netclasses, netnames, courtyards, constraints, layer, pairs=()):
+    def __init__(self, name, netclasses, netnames, courtyards, constraints, layer, pairs=(), types=None):
+        self.types = types or {}         # {"A": "via", "B": "track"}: a rule between item types
         self.pairs = list(pairs)         # inDiffPair() wildcards (base names); empty = any
         self.name = name
         self.netclasses = netclasses     # set; empty = any
@@ -81,6 +82,8 @@ class DruRule:
         self.layer = layer
 
     def applies(self, net, netclass):
+        if self.types:                   # item-type rules are read by dru_typed(), not per net
+            return False
         if self.netclasses and netclass not in self.netclasses:
             return False
         if self.netnames and net not in self.netnames:
@@ -96,7 +99,7 @@ _TERM = [
     (re.compile(r"^[AB]\.NetClass\s*==\s*'([^']*)'$"), "class"),
     (re.compile(r"^[AB]\.NetName\s*==\s*'([^']*)'$"), "name"),
     (re.compile(r"^[AB]\.(?:intersectsCourtyard|insideCourtyard|intersectsFrontCourtyard|intersectsBackCourtyard)\('([^']*)'\)$"), "court"),
-    (re.compile(r"^[AB]\.Type\s*==\s*'(Track|Via|Arc|Pad)'$"), "type"),
+    (re.compile(r"^([AB])\.Type\s*==\s*'(Track|Via|Arc|Pad)'$", re.I), "type"),
     (re.compile(r"^[AB]\.inDiffPair\('([^']*)'\)$"), "pair"),
 ]
 
@@ -112,6 +115,7 @@ def load_dru(path):
         name = str(r[1])
         cond = get(r, "condition")
         classes, names, courts, pairs, ok = set(), set(), [], [], True
+        types = {}
         if cond is not None:
             expr = str(cond[1])
             terms = [_unparen(t) for t in expr.split("&&")]
@@ -135,6 +139,8 @@ def load_dru(path):
                             courts.append(m.group(1))
                         elif kind == "pair":
                             pairs.append(m.group(1))
+                        elif kind == "type":
+                            types[m.group(1)] = m.group(2).lower()
                         break
                 else:
                     ok = False
@@ -151,7 +157,10 @@ def load_dru(path):
                     vals[str(sub[0])] = _mm(sub[1])
             cons[typ] = vals
         layer = get(r, "layer")
-        rules.append(DruRule(name, classes, names, courts, cons, str(layer[1]) if layer else None, pairs))
+        if types and (classes or names or courts or pairs or layer):
+            ignored.append((name, "item-type rule with other conditions: not used"))
+            continue
+        rules.append(DruRule(name, classes, names, courts, cons, str(layer[1]) if layer else None, pairs, types))
     return rules, ignored
 
 
@@ -190,6 +199,25 @@ def dru_value(rules, net, netclass, typ, court=None, which=("opt", "min")):
             continue
         if not r.courtyards and court is not None:
             pass   # a global rule still applies inside a courtyard unless overridden later
+        v = r.constraints[typ]
+        for w in which:
+            if w in v:
+                best = v[w]
+                break
+    return best
+
+
+def dru_typed(rules, typ, a, b, which=("min",)):
+    """A rule between two item types, e.g. dru_typed(rules, "clearance", "via", "track"):
+    the last matching rule wins. Arc counts as track. Returns None if no rule applies."""
+    norm = lambda t: "track" if t == "arc" else t
+    best = None
+    for r in rules:
+        if not r.types or typ not in r.constraints:
+            continue
+        ta, tb = norm(r.types.get("A", "")), norm(r.types.get("B", ""))
+        if sorted((ta, tb)) != sorted((a, b)):
+            continue
         v = r.constraints[typ]
         for w in which:
             if w in v:

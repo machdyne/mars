@@ -71,6 +71,8 @@ class RNet:
     pads: list = field(default_factory=list)          # single: [Pad]; pair: [(padP, padN)] per end
 
     own_id: int = 0                    # static-copper owner (several objects of one net share it)
+    taps: list = None                  # pair: per end, the other pads of P and N there (terminations, duplicate pins)
+    loose: list = None                 # pair: per end, True where it was grouped by place and ends in stubs
     gate: tuple = None                 # pair stub: (layer, x, y, (ux, uy)) where it meets its pair's trunk
 
     @property
@@ -154,6 +156,18 @@ class Job:
         self.hole_copper = float(self._hole_copper if self._hole_copper is not None
                                  else pro_rules.get("min_hole_clearance", 0.25))
         self.dru, self.dru_ignored = R.load_dru(rel(j.get("dru", base + ".kicad_dru")))
+        # hole to hole: job, then a DRU via-to-via rule, then the board setup, then 0.25
+        if "hole_to_hole" not in d:
+            h = R.dru_typed(self.dru, "hole_to_hole", "via", "via")
+            self.hole_clearance = float(h if h is not None else pro_rules.get("min_hole_to_hole", 0.25))
+        # via to track clearance (KiCad DRU 'A.Type == via && B.Type == track'): job, then DRU; 0 = none
+        vt = d.get("via_track_clearance")
+        if vt is None:
+            vt = R.dru_typed(self.dru, "clearance", "via", "track")
+        self.via_track_clearance = float(vt or 0.0)
+        # copper clearance between two vias wherever they are (0 = class and zone clearances). A
+        # neck-down rule that covers only the routing layers does not relax it: a via is on every layer
+        self.via_clearance = float(d.get("via_clearance", 0.0) or 0.0)
         self.zones = []
         self._zone_index = {}
         self.vias_in_pads = {}
@@ -173,6 +187,11 @@ class Job:
             if pe not in ("split", "coupled", "stubs"):
                 raise JobError("footprint %s: pair_escape must be \"split\", \"coupled\" or \"stubs\"" % ref)
             self.pair_escape[ref] = pe
+        self._escape_set = {ref for ref, opt in j.get("footprint", {}).items() if "pair_escape" in opt}
+        # pairs whose P and N pads do not match by footprint: pads within this distance of each other
+        # (chained) make one end of the pair
+        self.pair_end_reach = float(j.get("pair_end_reach", 5.0))
+        self.pair_ends_loose = bool(j.get("pair_ends_loose", False))
         self.keepouts = []
         for k in j.get("keepout", []):
             self.keepouts.append(dict(geom=self._region(k), layers=k.get("layers", self.layers),
@@ -336,11 +355,28 @@ class Job:
                     self._take(taken, P, name); self._take(taken, N, name)
                     pp = [p for p in pads_of[P] if not any(e.search(p.ref) for e in excl)]
                     pn = [p for p in pads_of[N] if not any(e.search(p.ref) for e in excl)]
-                    ends = _pair_ends(pp, pn)
+                    ends, taps = _pair_ends(pp, pn), None
                     if ends is None:
-                        raise JobError("pair %s/%s: cannot match P and N pads by footprint (%d/%d pads)"
-                                       % (P, N, len(pp), len(pn)))
-                    self.rnets.append(RNet(len(self.rnets) + 1, b, rc, (P, N), ends))
+                        # P and N pads not matched by footprint: group them by place (a connector
+                        # with its terminations, series resistors, USB-C's duplicate pins)
+                        ends, taps = _pair_clusters(pp, pn, self.pair_end_reach, self.board.pads)
+                        if ends is None:
+                            raise JobError("pair %s/%s: cannot match P and N pads by footprint (%d/%d pads), "
+                                           "nor group them into two ends within pair_end_reach = %.1f mm"
+                                           % (P, N, len(pp), len(pn), self.pair_end_reach))
+                        for k, ((a, bq), tp, split) in enumerate(zip(ends, taps, _pair_clusters.split)):
+                            if split and self.pair_escape.get(a.ref) != "stubs":
+                                if a.ref in self._escape_set:
+                                    print("mars: pair %s: P and N at %s are not neighbours or have more pads; "
+                                          "pair_escape = \"stubs\" there instead of \"%s\"" % (b, a.ref, self.pair_escape[a.ref]))
+                                self.pair_escape[a.ref] = "stubs"
+                    r_ = RNet(len(self.rnets) + 1, b, rc, (P, N), ends)
+                    r_.taps = taps
+                    # ends grouped by place: their stubs are evened out afterwards, so no balance is
+                    # asked of the gate. Ends matched by footprint (BGA balls) keep the balance rule:
+                    # without it their stubs came out millimetres apart
+                    r_.loose = [taps is not None or self.pair_ends_loose] * len(ends)
+                    self.rnets.append(r_)
             else:
                 complete = bool(self.raw["class"][name].get("complete", False))
                 for n in members:
@@ -504,6 +540,93 @@ class Job:
 
 def _aslist(x):
     return [x] if isinstance(x, str) else list(x)
+
+
+def _pair_clusters(pp, pn, reach, all_pads):
+    """Group the P and N pads of a pair into its two ends by place: pads within ``reach`` of
+    each other (chained) are one end. Each end gets a main P/N pad pair: the closest P/N pair
+    with nothing between them (two termination resistors, neighbouring pins), oriented like
+    the other end; the other pads there are taps, reached from the pair by single tracks.
+    Returns (ends, taps) and sets _pair_clusters.split: per end, True where no such pair
+    exists and the pair must end in a gate with stubs."""
+    from shapely.geometry import LineString
+    allp = [(q, 0) for q in pp] + [(q, 1) for q in pn]
+    n = len(allp)
+
+    def grouped(rch):
+        parent = list(range(n))
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+        for i in range(n):
+            for k in range(i + 1, n):
+                a, b = allp[i][0], allp[k][0]
+                if math.hypot(a.x - b.x, a.y - b.y) <= rch:
+                    parent[find(i)] = find(k)
+        gs = {}
+        for i in range(n):
+            gs.setdefault(find(i), []).append(allp[i])
+        return list(gs.values())
+    # the two ends of a short pair can lie within reach of each other: close the reach in
+    # until the pads fall into two ends that each have P and N
+    groups, rch = None, reach
+    while rch >= 0.5:
+        gs = grouped(rch)
+        if len(gs) == 2 and all({s for _, s in g_} == {0, 1} for g_ in gs):
+            groups = gs
+            break
+        if len(gs) > 2:
+            break
+        rch -= 0.25
+    if groups is None:
+        return None, None
+    groups = sorted(groups, key=lambda g_: min((q.ref, q.number) for q, _ in g_))
+
+    def between(a, b):
+        line = LineString([(a.x, a.y), (b.x, b.y)]).buffer(0.05)
+        return any(q.net not in (a.net, b.net) and q.geom.intersects(line) for q in all_pads)
+
+    def centre(grp):
+        return (sum(q.x for q, _ in grp) / len(grp), sum(q.y for q, _ in grp) / len(grp))
+
+    ends, taps, split = [], [], []
+    for gi, grp in enumerate(groups):
+        P_ = [q for q, s in grp if s == 0]
+        N_ = [q for q, s in grp if s == 1]
+        cx, cy = centre(grp)
+        ox, oy = centre(groups[1 - gi])
+        dx, dy = ox - cx, oy - cy
+        # P on the left or right of the way to the other end; at the other end the same
+        # (seen the same way) when the pair runs straight without crossing P and N
+        def pside(a, b):
+            mx, my = (a.x + b.x) / 2, (a.y + b.y) / 2
+            v = dx * (a.y - my) - dy * (a.x - mx)
+            return (v > 0) - (v < 0)
+        other = groups[1 - gi]
+        oP = [q for q, s in other if s == 0]
+        oN = [q for q, s in other if s == 1]
+        ob = min(((a, b) for a in oP for b in oN), key=lambda ab: (between(*ab), math.hypot(ab[0].x - ab[1].x, ab[0].y - ab[1].y)))
+        omx, omy = (ob[0].x + ob[1].x) / 2, (ob[0].y + ob[1].y) / 2
+        ov = dx * (ob[0].y - omy) - dy * (ob[0].x - omx)
+        want = (ov > 0) - (ov < 0)
+
+        def score(ab):
+            a, b = ab
+            d = math.hypot(a.x - b.x, a.y - b.y)
+            mid = math.hypot((a.x + b.x) / 2 - cx, (a.y + b.y) / 2 - cy)
+            # neighbours first (nothing between P and N: the pair can end there coupled), then
+            # the orientation of the other end, then close together, then one footprint
+            return (between(a, b), want != 0 and pside(a, b) != want, round(d, 2), a.ref != b.ref, mid)
+        a, b = min(((a, b) for a in P_ for b in N_), key=score)
+        rest = [q for q, _ in grp if q is not a and q is not b]
+        ends.append((a, b))
+        taps.append(rest)
+        # no neighbouring P/N pair here: trunk to a gate, stubs to the pins (and the taps)
+        split.append(between(a, b))
+    _pair_clusters.split = split
+    return ends, taps
 
 
 def _pair_ends(pp, pn):

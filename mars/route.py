@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -69,13 +70,26 @@ def withdraw_arrivals(wd, g, failures, radius=0.6):
 
 
 def run_core(cmd, wd, extra=(), log=print):
+    """Run the core; its messages are passed on as they come and kept in WD/core.log.
+    Returns (conflict cells, objects outside their length window) of the state it ended with,
+    or (None, None) if the core did not say."""
     t = time.time()
-    p = subprocess.run([core_binary(), cmd, wd] + list(extra), capture_output=True, text=True)
-    for line in p.stderr.splitlines():
-        log("  " + line)
-    if p.returncode != 0:
+    p = subprocess.Popen([core_binary(), cmd, wd] + list(extra), stderr=subprocess.PIPE, text=True)
+    state = (None, None)
+    with open(os.path.join(wd, "core.log"), "a") as keep:
+        keep.write("== marscore %s %s\n" % (cmd, " ".join(extra)))
+        for line in p.stderr:
+            line = line.rstrip("\n")
+            keep.write(line + "\n")
+            keep.flush()
+            log("  " + line)
+            m = re.match(r"\s*best state: (-?\d+) conflict cells(?:, (\d+) outside[a-z ]*)?(?:, (\d+) without a route)?", line)
+            if m:      # an object without a route counts as a conflict: the board is not settled
+                state = (max(int(m.group(1)), 0) + 2000 * int(m.group(3) or 0), int(m.group(2) or 0))
+    if p.wait() != 0:
         raise RuntimeError("marscore %s failed (exit %d)" % (cmd, p.returncode))
     log("  marscore %s: %.1f s" % (cmd, time.time() - t))
+    return state
 
 
 def add_delays(job, info, tracks, vias, si=None):
@@ -205,7 +219,7 @@ def _write_corr(job, wd, info):
     """corr.txt: emitted metric minus the core's grid estimate, per object. False if nothing is out of window."""
     est = {}
     fn = os.path.join(wd, "report_route.txt")
-    for line in open(fn):
+    for line in (open(fn) if os.path.exists(fn) else ()):     # none yet when continuing from a checkpoint
         parts = line.split()
         kv = dict(p.split("=", 1) for p in parts[2:] if "=" in p)
         if "est" in kv:
@@ -223,7 +237,7 @@ def _write_corr(job, wd, info):
     return any(not (lo <= info[m]["delay" if u == "ps" else "length"] <= hi) for m, (t, lo, hi, gname, u) in tg.items())
 
 
-def route(job, workdir=None, log=print, keep=False):
+def route(job, workdir=None, log=print, keep=False, checkpoint=False):
     wd = workdir or tempfile.mkdtemp(prefix="mars-")
     os.makedirs(wd, exist_ok=True)
     log("mars: %s -> %s" % (os.path.basename(job.board_path), os.path.basename(job.output)))
@@ -237,7 +251,15 @@ def route(job, workdir=None, log=print, keep=False):
     # make way); meanders for the short ones come after routing (mars finish / mars tune)
     straighten = job.tune_mode == "straighten" and job.groups
     inline = (job.tune_mode == "inline" or straighten) and job.groups
-    if inline:
+    # length_start = "settled": the first run only completes the board (several times faster on a
+    # large one); the length windows come in afterwards, one object at a time from the settled board
+    late = bool(inline) and str(job.raw.get("length_start", "first")) == "settled"
+    first = inline and not late
+    # length_fill: how far below its window (in tolerances) a member may end in routing, because
+    # meanders after routing (mars tune) will fill that in. Where there is room for meanders, this
+    # keeps the router from sending short nets the long way round.
+    fill = ["-fill", str(float(job.raw.get("length_fill", 0.0)))] if float(job.raw.get("length_fill", 0.0)) > 0 else []
+    if first:
         write_groups(job, wd)
         if getattr(job, "stub_corr", None):
             # trunks of pairs routed as trunk + stubs: the stubs of the last run count towards the target
@@ -259,53 +281,104 @@ def route(job, workdir=None, log=print, keep=False):
                     ps = si0.net_delay(r.nets[0], kts, kvs, []) if si0 else 0.0
                     f.write("%d %.6f %.6f\n" % (r.id, mm, ps))
     rec = {"iterations": ["-rec"], "objects": ["-recall"]}.get(str(job.raw.get("record", "")), [])
-    run_core("route", wd, ["-i", str(job.iterations), "-s", str(job.seed)] + rec +
-             (["-soft", str(job.soft_cells)] if inline else []) + (["-nomeander"] if straighten else []) + (["-lclean", str(job.length_clean)] if job.length_clean else []), log)
+    pfile = os.path.join(wd, "paths.txt")
+    if checkpoint:
+        # a run that was stopped: go on from the last state it saved
+        shutil.copyfile(os.path.join(wd, "checkpoint.txt"), pfile)
+        log("continuing from %s" % os.path.join(wd, "checkpoint.txt"))
+        settled = True
+    else:
+        # (pair rounds: after a round that ended with faults but inside its windows, another order;
+        # it would be repeated as it was. Otherwise the same, so the length corrections converge)
+        st = run_core("route", wd, ["-i", str(job.iterations), "-s", str(job.seed + 7 * getattr(job, "seed_bump", 0))] + rec +
+                      (["-soft", str(job.soft_cells)] if first else []) + (["-nomeander"] if straighten and first else []) + (["-lclean", str(job.length_clean)] if job.length_clean and first else []) + (fill if first else []), log)
+        settled = st[0] == 0
+    repair_it = int(job.raw.get("repair_iterations", min(job.reroute_iterations, 40)))
+
+    mutable = [os.path.join(wd, n_) for n_ in ("paths.txt", "nets.txt", "avoid.txt")]
+
+    def snapshot():
+        for fn in mutable:
+            if os.path.exists(fn):
+                shutil.copyfile(fn, fn + ".before")
+
+    def repair(seed):
+        """Reroute after a pair end or a pair's copper was found wanting (call snapshot() before
+        changing what the core may use). A board that was settled stays so: if the repair leaves
+        conflicts or loses an object, the board and the restrictions from before it are put back."""
+        st = run_core("route", wd, ["-r", "-i", str(repair_it), "-s", str(seed)], log)
+        if settled and st[0]:
+            for fn in mutable:
+                if os.path.exists(fn + ".before"):
+                    shutil.copyfile(fn + ".before", fn)
+                elif os.path.exists(fn):
+                    os.remove(fn)
+            log("  the repair did not settle: kept the board from before it")
+            return False
+        return True
+
     em = Emitter(job, g, log)
     paths = read_paths(os.path.join(wd, "paths.txt"))
     tracks, vias, info = em.emit_all(paths)
     # split pair ends the emitter could not fan out: withdraw that arrival and route those pairs again
     for k in range(4):
-        if not em.fan_failures:
+        if not em.fan_failures or repair_it <= 0:
             break
         log("split ends to route again (no fan, or too much skew): %s" % ", ".join(n for n, _ in em.fan_failures))
+        snapshot()
         withdraw_arrivals(wd, g, em.fan_failures)
-        run_core("route", wd, ["-r", "-i", str(job.reroute_iterations), "-s", str(job.seed + 100 + k)], log)
+        done = repair(job.seed + 100 + k)
         em = Emitter(job, g, log)
         paths = read_paths(os.path.join(wd, "paths.txt"))
         tracks, vias, info = em.emit_all(paths)
+        if not done:
+            break
     # pairs whose finished copper breaks a rule the centreline model cannot see (a turn too tight
     # for the offset tracks, a track too close to fixed copper beside a via): route them again,
     # keeping out of that spot
     for k in range(6):
-        if not em.pair_defects:
+        if not em.pair_defects or repair_it <= 0:
             break
         log("pairs to route again: %s" % ", ".join("%s (%s at %.2f, %.2f)" % (n_, w_, x_, y_) for _, n_, x_, y_, w_ in em.pair_defects))
+        snapshot()
         with open(os.path.join(wd, "avoid.txt"), "a") as f:
             for rid, _, x_, y_, _ in em.pair_defects:
                 i_, j_ = g.ij(x_, y_)
                 f.write("%d %d %d %d\n" % (rid, i_, j_, int(round(0.8 / g.res))))
         with open(os.path.join(wd, "redo.txt"), "w") as f:
             f.write("\n".join(str(rid) for rid in sorted({d[0] for d in em.pair_defects})) + "\n")
-        run_core("route", wd, ["-r", "-i", str(job.reroute_iterations), "-s", str(job.seed + 200 + k)], log)
+        done = repair(job.seed + 200 + k)
         os.remove(os.path.join(wd, "redo.txt"))
         em = Emitter(job, g, log)
         paths = read_paths(os.path.join(wd, "paths.txt"))
         tracks, vias, info = em.emit_all(paths)
+        if not done:
+            break
     si = add_delays(job, info, tracks, vias)
     if inline:
         # lengths were planned inside the negotiation on the grid; correct for fillets, stubs and pin
         # delays measured on the emitted copper, and let the core settle the remainder
+        if late:
+            write_groups(job, wd, info)
         for p in range(job.tune_passes):
             if not _write_corr(job, wd, info):
                 break
             log("inline length pass %d" % (p + 1))
-            run_core("route", wd, ["-r", "-i", str(job.reroute_iterations), "-s", str(job.seed + p + 1),
-                                   "-soft", str(job.soft_cells)] + (["-nomeander"] if straighten else []) + (["-lclean", str(job.length_clean)] if job.length_clean else []), log)
+            snapshot()
+            st2 = run_core("route", wd, ["-r", "-i", str(job.reroute_iterations), "-s", str(job.seed + p + 1),
+                                    "-soft", str(job.soft_cells)] + (["-nomeander"] if straighten else []) + (["-lclean", str(job.length_clean)] if job.length_clean else []) + fill, log)
+            if settled and st2[0]:
+                # a correction that leaves conflicts on a board that had none is not worth its lengths
+                for fn in mutable:
+                    if os.path.exists(fn + ".before"):
+                        shutil.copyfile(fn + ".before", fn)
+                log("  the correction did not settle: kept the board from before it")
             em = Emitter(job, g, log)
             paths = read_paths(os.path.join(wd, "paths.txt"))
             tracks, vias, info = em.emit_all(paths)
             add_delays(job, info, tracks, vias, si)
+            if settled and st2[0]:
+                break
         job.tune_passes = 0
     frozen = None
     locked = []
@@ -355,15 +428,36 @@ def route(job, workdir=None, log=print, keep=False):
             if t.net in job.keep_nets:
                 old_cu.setdefault((t.net, t.layer), []).append(t.geom().buffer(t.width / 2 * 0.9, 8, cap_style="flat"))
         old_cu = {k: unary_union(v) for k, v in old_cu.items()}
+        old_cl = {}
+        for t in b.tracks:
+            if t.net in job.keep_nets:
+                old_cl.setdefault((t.net, t.layer), []).append(t.geom().buffer(3e-4, 4))
+        old_cl = {k: unary_union(v) for k, v in old_cl.items()}
         kept_new = []
+        kept_ends = set()                              # end points of the new tracks kept so far
+        ek = lambda t_: ((t_.net, t_.layer, round(t_.a[0], 4), round(t_.a[1], 4)), (t_.net, t_.layer, round(t_.b[0], 4), round(t_.b[1], 4)))
         for t in tracks:
             cu = old_cu.get((t.net, t.layer))
             if cu is None or not t.geom().intersects(cu):
                 kept_new.append(t)
+                kept_ends.update(ek(t))
                 continue
             if not cu.contains(t.geom()):
                 kept_new.append(t)
+                kept_ends.update(ek(t))
+            elif not getattr(job, "stub_phase", False) and (ek(t)[0] in kept_ends or ek(t)[1] in kept_ends):
+                # a piece inside old copper in the middle of a branch: it joins what came before
+                # it to what follows (left out, the two were joined by overlap only)
+                kept_new.append(t)
+                kept_ends.update(ek(t))
+            elif getattr(job, "stub_phase", False) and not old_cl[(t.net, t.layer)].contains(t.geom()):
+                # inside the trunk's copper but not along its centreline (a stub's first step,
+                # turning off within the track's width): it stays, or the stub would start beside
+                # the trunk's line, joined to it by overlap only
+                kept_new.append(t)
         tracks = kept_new
+        if getattr(job, "stub_phase", False):
+            tracks = _join_leads(b, tracks, vias)
     for t in tracks:
         b.add_track(t)
     have = {(v.net, round(v.x, 3), round(v.y, 3)) for v in b.vias}
@@ -374,16 +468,33 @@ def route(job, workdir=None, log=print, keep=False):
         have.add((v.net, round(v.x, 3), round(v.y, 3)))
         b.add_via(v)
     b.save(job.output)
-    if em.gates and not getattr(job, "stub_phase", False):
+    # pairs whose coupled ends have taps (terminations, USB-C's second D+/D-): reached by single
+    # tracks once the pair is placed
+    gated_ids = {rn.id for rn, *_ in em.gates}
+    tapped = [r for r in job.rnets if r.is_pair and r.taps and info.get(r.id, {}).get("ok")
+              and any(t for e, t in enumerate(r.taps) if not (r.id in gated_ids and _end_gated(em.gates, r, e)))]
+    if (em.gates or tapped) and not getattr(job, "stub_phase", False):
         # pairs routed as trunks: now their P and N stubs, as single nets, together with all
         # other single nets (the trunks stay as they are)
-        job2 = stub_job(job, em.gates, log)
+        failed = {r.name for r in job.rnets if not info.get(r.id, {}).get("ok")}
+        job2 = stub_job(job, em.gates, log, tapped=tapped, failed=failed)
         wd2 = os.path.join(wd, "stubs")
         summary = route(job2, workdir=wd2, log=log, keep=True)
+        # a gate whose stub found no route (the trunk arrived with P and N the other way round
+        # than the balls lie, so the stubs would have to cross): the trunk may not end there again
+        bad_gates = []
+        gate_at = {}
+        for rn_, _e, _ly, _p, _o, _b, _k, at_ in em.gates:
+            gate_at.setdefault(rn_.id, []).append(at_)
+        for rn_, e_, _ly, pts_, _out, balls_, _kl, _at in em.gates:
+            if any("%s@%s" % (net_, balls_[net_].ref) in summary.get("unrouted", []) for net_ in pts_):
+                xs_ = [q[0] for q in pts_.values()]; ys_ = [q[1] for q in pts_.values()]
+                bad_gates.append((rn_.id, sum(xs_) / len(xs_), sum(ys_) / len(ys_), rn_.name, balls_[next(iter(pts_))].ref))
+        crossed_gates = list(em.crossed_gates)
         # the stubs of a pair are rarely the same length: even P and N out on the trunk
         from .boardtune import deskew_board
         from .job import Job
-        deskew_board(Job(job.path, board_override=job.output, only=job.only), job.output, job.output,
+        skews = deskew_board(Job(job.path, board_override=job.output, only=job.only), job.output, job.output,
                      limit=job.pair_skew_limit, log=log)
         gated = {rn.id for rn, *_ in em.gates}
         in_groups = {m for gr in job.groups for m in gr.members} | {gr.ref for gr in job.groups}
@@ -442,6 +553,15 @@ def route(job, workdir=None, log=print, keep=False):
                 job3.stub_round = getattr(job, "stub_round", 0) + 1
                 job3.best_round = prev
                 job3.detours = list(getattr(job, "detours", []))
+                job3.seed_bump = getattr(job, "seed_bump", 0) + (1 if faults and not miss else 0)
+                # a pair with a fault whose stubs had to cross at a gate: not that gate again
+                for rid_, name_, at_ in crossed_gates:
+                    if any(name_ in it_ for k_ in ("skew", "unconnected", "clearance") for it_ in rep_.items.get(k_, [])) \
+                            and not any(b_[0] == rid_ and math.dist((b_[1], b_[2]), at_) < 0.3 for b_ in bad_gates):
+                        bad_gates.append((rid_, at_[0], at_[1], name_, "stubs cross"))
+                for rid_, x_, y_, name_, ref_ in bad_gates:
+                    job3.detours.append((-rid_, x_, y_, 2.0 * job.classes[next(r.cls.name for r in job.rnets if r.id == rid_)].pitch))
+                    log("  %s: gate at (%.2f, %.2f) not used again (%s)" % (name_, x_, y_, ref_ if " " in ref_ else "no route for a stub at " + ref_))
                 if job3.stub_round >= 2:
                     # with the stubs counted the meanders still did not fit (or overshot): send the
                     # trunk around a disc in the most open part of its way, sized by what is missing
@@ -451,6 +571,13 @@ def route(job, workdir=None, log=print, keep=False):
                     pads_ = [q.geom for q in job.board.pads]
                     tree = _T(pads_)
                     for r in job.rnets:
+                        if r.id in gated and not info.get(r.id, {}).get("ok"):
+                            # no route around its detour disc: the disc was too large for the place
+                            for d in [d for d in job3.detours if d[0] == r.id]:
+                                job3.detours.remove(d)
+                                if d[3] * 0.6 >= 0.3:
+                                    job3.detours.append((r.id, d[1], d[2], d[3] * 0.6))
+                            continue
                         if r.id not in miss:
                             continue
                         t_, lo_, hi_, _, u_ = tg[r.id]
@@ -479,7 +606,8 @@ def route(job, workdir=None, log=print, keep=False):
                         if best:
                             job3.detours.append((r.id, best[1], best[2], max(0.5, need / 1.14)))
                     for d in job3.detours:
-                        log("  detour for object %d: disc of %.2f mm at (%.2f, %.2f)" % (d[0], d[3], d[1], d[2]))
+                        if d[0] > 0:
+                            log("  detour for object %d: disc of %.2f mm at (%.2f, %.2f)" % (d[0], d[3], d[1], d[2]))
                 return route(job3, workdir=wd, log=log, keep=True)
         return summary
     summary = summarize(job, info)
@@ -493,54 +621,170 @@ def route(job, workdir=None, log=print, keep=False):
 ROUNDS = 12      # pair-target rounds (trunks routed again with stubs counted, detours sized)
 
 
-def stub_job(job, gates, log=print):
+def _same_pad(job2, q):
+    """The pad of job2's board at the place of pad q (of another reading of the board)."""
+    return next(p for p in job2.board.pads if p.net == q.net and p.ref == q.ref and p.number == q.number
+                and abs(p.x - q.x) < 1e-6 and abs(p.y - q.y) < 1e-6)
+
+
+def _stub_class(job2, rn):
+    """The single-net class of a pair's stubs and taps: the pair's width, its gap as clearance."""
+    import copy
+    sc_name = rn.cls.name + "/stub"
+    if sc_name not in job2.classes:
+        base = job2.classes[rn.cls.name]
+        sc = copy.copy(base)
+        sc.name = sc_name
+        sc.pair = False
+        # P and N stubs of a pair meet at the pair gap; in neck-down zones the zone's rule
+        sc.clearance = min(base.clearance, base.gap)
+        # in a neck-down zone a stub is as narrow as the other single nets there
+        def zw(z, w):
+            ws = [o.zones[z][0] for o in job2.classes.values() if not o.pair and z in o.zones]
+            return min([w] + ws)
+        sc.zones = {z: (zw(z, w), min(c, sc.clearance)) for z, (w, c) in base.zones.items()}
+        sc.gap = 0.0
+        sc.pair_via_pitch = 0.0
+        sc.layers = list(base.layers)
+        job2.classes[sc_name] = sc
+    return job2.classes[sc_name]
+
+
+def _join_leads(b, tracks, vias):
+    """A stub starts on its trunk's lead, a little before the lead's end: a few microns before
+    it, where its first arc leaves the line, or a cell before it, turning off at an angle. The
+    trunk's tip beyond that point would be a spur (KiCad: "track has unconnected end"). The
+    trunk is ended where the stub leaves it; where the stub turns off at an angle, a small arc
+    joins the two. Changes the board's kept tracks in place; returns the new tracks."""
+    from .board import Track
+    from .sexpr import get as _get
+    cand = {}                                       # (id(node), key) -> (d, node, key, okey, P0, track, which end)
+    for t in tracks:
+        for wh, P0 in (("a", t.a), ("b", t.b)):
+            for node in b.tree:
+                if not (isinstance(node, list) and node and node[0] == "segment" and b.net_of(node) == t.net
+                        and _get(node, "layer")[1] == t.layer):
+                    continue
+                for key, okey in (("start", "end"), ("end", "start")):
+                    en, on = _get(node, key), _get(node, okey)
+                    E, O = (float(en[1]), float(en[2])), (float(on[1]), float(on[2]))
+                    d = math.dist(E, P0)
+                    L_ = math.dist(E, O)
+                    if not (1e-6 < d < 0.16) or d > L_ - 1e-6 or math.dist(O, P0) > L_:
+                        continue
+                    if abs((E[0] - O[0]) * (P0[1] - O[1]) - (E[1] - O[1]) * (P0[0] - O[0])) / max(L_, 1e-9) > 2e-4:
+                        continue                               # not on this track's line
+                    if any(tt is not t and tt.net == t.net and tt.layer == t.layer and min(math.dist(tt.a, E), math.dist(tt.b, E)) < 1e-4
+                           and not (min(math.dist(tt.a, O), math.dist(tt.b, O)) < 1e-5 and tt.mid is None)
+                           for tt in list(b.tracks) + tracks) \
+                            or any(v_.net == t.net and math.dist((v_.x, v_.y), E) < 1e-4 for v_ in list(b.vias) + vias):
+                        continue                               # something joins at that end: leave it
+                    k = (id(node), key)
+                    if k not in cand or d < cand[k][0]:        # the point nearest the end is where the stub's copper starts
+                        cand[k] = (d, node, key, okey, P0, t, wh)
+    out = list(tracks)
+    for d, node, key, okey, P0, t, wh in cand.values():
+        en, on = _get(node, key), _get(node, okey)
+        E, O = (float(en[1]), float(en[2])), (float(on[1]), float(on[2]))
+        u = ((E[0] - O[0]) / math.dist(E, O), (E[1] - O[1]) / math.dist(E, O))
+        new_end = P0
+        if t.mid is None and d > 0.02:
+            # the stub turns off at an angle: trunk and stub each give a little, an arc joins them
+            Q = t.b if wh == "a" else t.a
+            lt = math.dist(P0, Q)
+            w = ((Q[0] - P0[0]) / lt, (Q[1] - P0[1]) / lt)
+            cosang = max(-1.0, min(1.0, u[0] * w[0] + u[1] * w[1]))
+            th = math.acos(cosang)                              # turning angle
+            if math.radians(3) < th <= math.radians(150):       # (a hairpin gets no arc: the trunk just ends where the stub turns back)
+                tl = min(0.03, 0.45 * lt, 0.45 * math.dist(P0, O))
+                A = (P0[0] - u[0] * tl, P0[1] - u[1] * tl)
+                B = (P0[0] + w[0] * tl, P0[1] + w[1] * tl)
+                r = tl / math.tan(th / 2)
+                bis = (w[0] - u[0], w[1] - u[1])
+                lb = math.hypot(*bis)
+                m_ = r * (1 / math.cos(th / 2) - 1)
+                M = (P0[0] + bis[0] / lb * m_, P0[1] + bis[1] / lb * m_)
+                out.append(Track(t.net, t.layer, t.width, A, B, M))
+                if wh == "a":
+                    t.a = B
+                else:
+                    t.b = B
+                new_end = A
+        for tt in b.tracks:
+            if tt.net == t.net and tt.layer == t.layer and tt.mid is None:
+                if math.dist(tt.a, E) < 1e-5 and math.dist(tt.b, O) < 1e-5:
+                    tt.a = new_end
+                elif math.dist(tt.b, E) < 1e-5 and math.dist(tt.a, O) < 1e-5:
+                    tt.b = new_end
+        en[1], en[2] = round(new_end[0], 6), round(new_end[1], 6)
+    return out
+
+
+def _end_gated(gates, rn, e):
+    return any(g[0].id == rn.id and g[1] == e for g in gates)
+
+
+def stub_job(job, gates, log=print, tapped=(), failed=None):
     """The second phase of trunk + stubs: the same job on the board with the trunks, where every
-    pair with gates is replaced by single-net stub objects from its balls to the gates."""
+    pair with gates is replaced by single-net stub objects from its balls to the gates, and every
+    pair with taps at a coupled end by single-net objects from its pads there to the taps."""
     import copy
     from .job import Job, RNet
     job2 = Job(job.path, board_override=job.output, only=job.only)
-    job2.seed = job.seed
+    job2.seed = job.seed + 7 * getattr(job, "seed_bump", 0)       # (see route(): another order after a round with faults only)
     job2.output = job.output
     job2.stub_phase = True
     job2.tune_mode = "plain"
     job2.tune_passes = 0
     gated = {rn.id for rn, *_ in gates}
-    names = {r.name for r in job.rnets if r.id in gated}
+    names = {r.name for r in job.rnets if r.id in gated} | {r.name for r in tapped}
     keep = [r for r in job2.rnets if r.name not in names]
+    if not job2.clear_existing and failed is not None:
+        # existing copper stays: what the first phase routed is on the board already; route
+        # only the stubs, the taps and what the first phase could not route
+        keep = [r for r in keep if r.name in failed]
     nid = max(r.id for r in job2.rnets) + 1
     owner = {}
-    for rn, e, layer, pts, out, balls in gates:
-        sc_name = rn.cls.name + "/stub"
-        if sc_name not in job2.classes:
-            base = job2.classes[rn.cls.name]
-            sc = copy.copy(base)
-            sc.name = sc_name
-            sc.pair = False
-            # P and N stubs of a pair meet at the pair gap; in neck-down zones the zone's rule
-            sc.clearance = min(base.clearance, base.gap)
-            # in a neck-down zone a stub is as narrow as the other single nets there
-            def zw(z, w):
-                ws = [o.zones[z][0] for o in job2.classes.values() if not o.pair and z in o.zones]
-                return min([w] + ws)
-            sc.zones = {z: (zw(z, w), min(c, sc.clearance)) for z, (w, c) in base.zones.items()}
-            sc.gap = 0.0
-            sc.pair_via_pitch = 0.0
-            job2.classes[sc_name] = sc
-        sc = job2.classes[sc_name]
+    for rn, e, layer, pts, out, balls, klead, _at in gates:
+        sc = _stub_class(job2, rn)
         for net in pts:
             # a stub may also run on its ball's layer, where the trunk may not
             for ly in balls[net].layers:
                 if ly in job2.layers and job2.layers.index(ly) not in sc.layers:
                     sc.layers = sorted(sc.layers + [job2.layers.index(ly)])
+        if rn.taps and e < len(rn.taps) and rn.taps[e]:
+            # stubs with taps join several pads of one net (USB-C's two D+ pins): they may cross the
+            # other stub, so they may use every layer of the job
+            sc.layers = sorted(set(sc.layers) | set(range(len(job2.layers))))
         for net, pt in pts.items():
             pad = next(p for p in job2.board.pads if p.net == net and p.ref == balls[net].ref
                        and abs(p.x - balls[net].x) < 1e-6 and abs(p.y - balls[net].y) < 1e-6)
-            r = RNet(nid, "%s@%s" % (net, pad.ref), sc, (net,), [pad])
-            r.gate = (layer, pt[0], pt[1], out)
+            # the pair's other pads at this end (terminations, duplicate pins) hang off the stub
+            taps = [q for t in ((rn.taps or [])[e] if rn.taps and e < len(rn.taps) else []) if t.net == net
+                    for q in job2.board.pads if q.net == net and q.ref == t.ref and q.number == t.number
+                    and abs(q.x - t.x) < 1e-6 and abs(q.y - t.y) < 1e-6]
+            r = RNet(nid, "%s@%s" % (net, pad.ref), sc, (net,), [pad] + taps)
+            r.gate = (layer, pt[0], pt[1], out, klead)
             r.own_id = owner.setdefault(net, nid)
             keep.append(r)
             job2.keep_nets.add(net)
             nid += 1
+    for rn in tapped:
+        sc = _stub_class(job2, rn)
+        for e, tp in enumerate(rn.taps):
+            if not tp or _end_gated(gates, rn, e):
+                continue
+            sc.layers = sorted(set(sc.layers) | set(range(len(job2.layers))))
+            for k, net in enumerate(rn.nets):
+                ts = [t for t in tp if t.net == net]
+                if not ts:
+                    continue
+                pads2 = [_same_pad(job2, q) for q in [rn.pads[e][k]] + ts]
+                r = RNet(nid, "%s@%s" % (net, pads2[0].ref), sc, (net,), pads2)
+                r.own_id = owner.setdefault(net, nid)
+                keep.append(r)
+                job2.keep_nets.add(net)
+                nid += 1
     job2.rnets = keep
     job2.by_name = {r.name: r for r in keep}
     ids = {r.id for r in keep}
